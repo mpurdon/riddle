@@ -1119,6 +1119,7 @@ from_me (an own address, and sent, a draft or authenticated), spoofs_me,
 free_mail_sender (gmail.com, outlook.com, icloud.com…),
 glyph_substitution ("| look forward", Latin mixed with Cyrillic in one word),
 cold_outreach (one-to-one mail from a stranger's free mailbox, not a reply),
+cold_followup (the same stranger's bump on a pitch you never answered, nobody you know in the thread),
 github_event (review_requested_you | review_requested_team | approved | commented | merged | closed | pushed | run_failed | opened | changes_requested),
 list_id (the List-Id identifier, e.g. platform.northwind.github.com)
 ```

@@ -45,10 +45,9 @@ WHEN cold_outreach
 END
 '''
 
-# v5: a pitch that offers "opportunities" and names nothing is Spoil, and so is
-# its bump. `marketing` scored the pitch .75 and the bump .14, so the
-# stranger's follow-up (`cold_followup`) is read through the thread. A
-# message that is plainly about a job for the reader stays with Career.
+# v5: a stranger's pitch that names nothing, and its bump, are Spoil
+# (generic_solicitation reads the thread; see riddle-signals). A message
+# plainly about a job for the reader stays with Career.
 [[meshes]]
 band = "safety"
 rank = 21

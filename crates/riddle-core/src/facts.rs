@@ -378,10 +378,8 @@ impl Facts {
         self.stranger_unanswered() && !self.is_reply && self.thread_length <= 1
     }
 
-    /// A stranger's second message: a bump or a "Re:" on a pitch the user
-    /// never answered. The same sender test as `cold_outreach`, with the
-    /// thread allowed to be longer, but only while nobody the user knows is
-    /// in it (`known_thread`). `is_reply` reads the subject line, so a
+    /// A stranger's bump on a pitch the user never answered, with nobody
+    /// the user knows in the thread. `is_reply` reads the subject line, so a
     /// pitch's own "Re:" does not make it a conversation.
     pub fn cold_followup(&self) -> bool {
         self.stranger_unanswered()

@@ -21,9 +21,9 @@
 //! bookings and carrier delivery notices: `travel_reservation` is travel
 //! only and `transactional` says nothing about what happened.
 //! `generic_solicitation` came with a cold pitch for "opportunities" and its
-//! bump ("just bumping this"): `marketing` scored the pitch .75 and the bump
-//! .14, and no fact says that a message offers nothing specific. It reads
-//! the thread, so the bump is judged by the pitch it quotes.
+//! bump: `marketing` missed the bump and no fact says a message offers
+//! nothing specific. It reads the thread, so the bump is judged by the pitch
+//! it quotes.
 //! `donation_appeal` came with the Payments review: `marketing` plus
 //! `payment_related` read Patreon discounts, toll-road offers and concert
 //! tickets as fundraising, and no fact tells an appeal from an ad.

@@ -231,7 +231,16 @@ pub fn expr_words(e: &Expr, evidence: Option<&Evidence>) -> String {
             "and",
         ),
         Expr::Or { items } => {
-            let parts = distinct(items.iter().map(|i| expr_words(i, evidence)).collect());
+            // With evidence, a branch that did not hold is not why the rule
+            // fired: "either it is not unsolicited mail or it is a follow-up"
+            // reads as a contradiction. Keep every branch if none held.
+            let held: Vec<&Expr> = items.iter().filter(|i| branch_held(i, evidence)).collect();
+            let shown = if held.is_empty() {
+                items.iter().collect()
+            } else {
+                held
+            };
+            let parts = distinct(shown.into_iter().map(|i| expr_words(i, evidence)).collect());
             if parts.len() == 2 {
                 format!("either {} or {}", parts[0], parts[1])
             } else {
@@ -240,6 +249,25 @@ pub fn expr_words(e: &Expr, evidence: Option<&Evidence>) -> String {
         }
         Expr::Not { item } => not_words(item, evidence),
         Expr::Always => String::new(),
+    }
+}
+
+/// Whether a boolean-fact branch held for the message; every other kind of
+/// branch counts as held, since its words already carry the message's value.
+fn branch_held(e: &Expr, evidence: Option<&Evidence>) -> bool {
+    match (e, evidence) {
+        (
+            Expr::Fact {
+                fact,
+                op,
+                value: FactValue::Bool(want),
+            },
+            Some(ev),
+        ) => match ev.facts.get(fact) {
+            Some(FactValue::Bool(actual)) => (actual == *want) != (*op == CmpOp::Neq),
+            _ => true,
+        },
+        _ => true,
     }
 }
 
@@ -830,6 +858,27 @@ mod tests {
             route_reading(&pay),
             "When payment related is very likely and requires action is likely, it is something to pay under Finance."
         );
+    }
+
+    #[test]
+    fn an_or_with_evidence_names_only_the_branch_that_held() {
+        let r =
+            route("WHEN cold_outreach OR cold_followup\n    IF recruiting@v1 < .80 → Spoil\nEND");
+        let facts = Facts {
+            is_reply: true,
+            thread_length: 2,
+            free_mail_sender: true,
+            ..Default::default()
+        };
+        let evaluations = [ev("recruiting", 0.1)];
+        let evidence = Evidence {
+            facts: &facts,
+            evaluations: &evaluations,
+        };
+        let said = route_decision(&r, &evidence);
+        assert!(said.contains("follow-up"), "{said}");
+        assert!(!said.contains("either"), "{said}");
+        assert!(!said.contains("not unsolicited"), "{said}");
     }
 
     #[test]
