@@ -1566,6 +1566,24 @@ mod tests {
     }
 
     #[test]
+    fn a_strangers_bump_on_a_pitch_you_never_answered_is_a_cold_followup() {
+        let mut bump = facts_for("someone96@gmail.com", &["INBOX"], AuthVerdict::Pass, false);
+        bump.is_reply = true;
+        bump.thread_length = 2;
+        assert!(bump.cold_followup() && !bump.cold_outreach());
+        let mut first = bump.clone();
+        first.is_reply = false;
+        first.thread_length = 1;
+        assert!(first.cold_outreach() && !first.cold_followup());
+        let mut known = bump.clone();
+        known.known_thread = true;
+        assert!(!known.cold_followup(), "someone you know is in the thread");
+        let mut answered = bump.clone();
+        answered.my_last_reply_at = Some(chrono::Utc::now());
+        assert!(!answered.cold_followup(), "you answered");
+    }
+
+    #[test]
     fn a_stranger_writing_one_to_one_from_a_free_mailbox_is_cold_outreach() {
         let cold = facts_for("someone96@gmail.com", &["INBOX"], AuthVerdict::Pass, false);
         assert!(cold.free_mail_sender && cold.cold_outreach());

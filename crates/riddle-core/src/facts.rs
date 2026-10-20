@@ -224,6 +224,7 @@ impl Facts {
             "free_mail_sender" => Bool(self.free_mail_sender),
             "glyph_substitution" => Bool(self.glyph_substitution),
             "cold_outreach" => Bool(self.cold_outreach()),
+            "cold_followup" => Bool(self.cold_followup()),
             "suspicious_domain" => Bool(self.suspicious_domain),
             "subject" => Text(self.subject.clone()),
             "sender_in_contacts" => Bool(self.sender_in_contacts),
@@ -297,6 +298,7 @@ impl Facts {
         "free_mail_sender",
         "glyph_substitution",
         "cold_outreach",
+        "cold_followup",
         "suspicious_domain",
         "subject",
         "sender_in_contacts",
@@ -373,6 +375,23 @@ impl Facts {
     /// your comment", a recruiter from a Gmail address), and so do some real
     /// people, which is why a rule pairs it with a Signal.
     pub fn cold_outreach(&self) -> bool {
+        self.stranger_unanswered() && !self.is_reply && self.thread_length <= 1
+    }
+
+    /// A stranger's second message: a bump or a "Re:" on a pitch the user
+    /// never answered. The same sender test as `cold_outreach`, with the
+    /// thread allowed to be longer, but only while nobody the user knows is
+    /// in it (`known_thread`). `is_reply` reads the subject line, so a
+    /// pitch's own "Re:" does not make it a conversation.
+    pub fn cold_followup(&self) -> bool {
+        self.stranger_unanswered()
+            && !self.known_thread
+            && (self.is_reply || self.thread_length > 1)
+    }
+
+    /// The part of `cold_outreach` and `cold_followup` that is about the
+    /// sender: a stranger at a free mailbox, no bulk headers, never answered.
+    fn stranger_unanswered(&self) -> bool {
         self.free_mail_sender
             && !self.known()
             && !self.is_sent
@@ -380,9 +399,7 @@ impl Facts {
             && !self.sender_in_never_hidden
             && !self.sender_is_vip
             && !self.automated()
-            && !self.is_reply
             && self.my_last_reply_at.is_none()
-            && self.thread_length <= 1
     }
 }
 

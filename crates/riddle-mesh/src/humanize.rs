@@ -554,6 +554,10 @@ fn bool_words(fact: &str, holds: bool) -> String {
             "it is unsolicited mail from a stranger's free mailbox",
             "it is not unsolicited mail from a stranger",
         ),
+        "cold_followup" => (
+            "it is a stranger's follow-up to mail you never answered",
+            "it is not a stranger's follow-up",
+        ),
         "from_community" => (
             "it comes from a community you belong to",
             "it does not come from a community",

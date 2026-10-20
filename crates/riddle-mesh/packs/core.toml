@@ -1,6 +1,6 @@
 id = "core"
 name = "Core"
-version = 4
+version = 5
 area = "Essentials"
 summary = "Never hides the people you protect, sets scams apart, surfaces mail from people you write to and real security alerts, and gives everything else a place to land."
 band = "specific"
@@ -42,6 +42,25 @@ ROUTES
 WHEN cold_outreach
     IF glyph_substitution → Contamination
     ELSE IF claims_prior_contact@v1 > .6 AND recruiting@v1 < .80 → Contamination
+END
+'''
+
+# v5: a pitch that offers "opportunities" and names nothing is Spoil, and so is
+# its bump. `marketing` scored the pitch .75 and the bump .14, so the
+# stranger's follow-up (`cold_followup`) is read through the thread. A
+# message that is plainly about a job for the reader stays with Career.
+[[meshes]]
+band = "safety"
+rank = 21
+text = '''
+Mesh: Unsolicited pitches
+Scope:
+All Digs
+
+ROUTES
+
+WHEN cold_outreach OR cold_followup
+    IF generic_solicitation@v1 > .70 AND recruiting@v1 < .80 → Spoil
 END
 '''
 

@@ -12,6 +12,7 @@ export const MESH_FACTS = [
   { name: 'free_mail_sender', kind: 'bool' },
   { name: 'glyph_substitution', kind: 'bool' },
   { name: 'cold_outreach', kind: 'bool' },
+  { name: 'cold_followup', kind: 'bool' },
   { name: 'suspicious_domain', kind: 'bool' },
   { name: 'subject', kind: 'text' },
   { name: 'sender_in_contacts', kind: 'bool' },

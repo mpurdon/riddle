@@ -1587,6 +1587,33 @@ mod tests {
         );
     }
 
+    /// The pitch about "opportunities" and its bump: `marketing` missed the
+    /// bump, so both ride on the thread-read Signal and the stranger tests.
+    #[test]
+    fn a_strangers_generic_pitch_and_its_bump_are_spoil() {
+        let first = riddle_core::Facts {
+            sender: "wing@gmail.com".into(),
+            sender_domain: "gmail.com".into(),
+            free_mail_sender: true,
+            ..Default::default()
+        };
+        let mut bump = first.clone();
+        bump.is_reply = true;
+        bump.thread_length = 2;
+        let pitch = [ev("generic_solicitation", 0.85), ev("recruiting", 0.6)];
+        for facts in [&first, &bump] {
+            let d = decide(&["core", "career"], facts, &pitch, &[]);
+            assert_eq!(d.disposition(), Some(&riddle_core::Disposition::Spoil));
+        }
+        let job = [ev("generic_solicitation", 0.85), ev("recruiting", 0.93)];
+        let d = decide(&["core", "career"], &first, &job, &[]);
+        assert_ne!(d.disposition(), Some(&riddle_core::Disposition::Spoil));
+        let mut known = bump.clone();
+        known.known_thread = true;
+        let d = decide(&["core", "career"], &known, &pitch, &[]);
+        assert_ne!(d.disposition(), Some(&riddle_core::Disposition::Spoil));
+    }
+
     #[test]
     fn a_job_alert_is_career_before_it_is_social() {
         let mut facts = bulk("social");
