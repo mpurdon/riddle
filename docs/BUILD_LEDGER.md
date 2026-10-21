@@ -120,3 +120,4 @@ Output tokens 1,083,416 (of which 650,721 estimated for subagents), fresh input 
 | 61 | refactor: the simplify pass: the judge bounds its own calls, retryability is stamped at the source, update_mesh just saves, the apply plan is taken once, pack offers clear on change, boot can fail, the gates' shell is a budget, one profile helper and one id list | 34 | 0 | 0 | 0 | 0 |
 | 62 | feat(mesh): a stranger's generic pitch and its bump are Spoil: cold_followup fact, generic_solicitation Signal, Unsolicited pitches in Core v5 | 2303 | 33318 | 14357714 | 66 | 0 |
 | 63 | refactor(mesh): simplify pass: an OR reads as the branch that held, the Director and ARCHITECTURE know cold_followup, shorter comments | 6 | 10589 | 2039421 | 27 | 4 |
+| 64 | feat(money): a statement-is-ready notice with no payment in it is Filed under Finance before Security sees it (Money v9) | 166 | 23096 | 7343429 | 44 | 0 |

@@ -1614,6 +1614,35 @@ mod tests {
         assert_ne!(d.disposition(), Some(&riddle_core::Disposition::Spoil));
     }
 
+    /// "Statement is ready … sign in" scored .95 as a security alert; a
+    /// statement that asks for no payment is Filed under Finance before
+    /// Security sees it, and one with a balance due is not.
+    #[test]
+    fn a_statement_is_ready_notice_is_filed_not_a_security_alert() {
+        let mut facts = riddle_core::Facts {
+            sender_domain: "ib.rbc.com".into(),
+            ..Default::default()
+        };
+        facts.subject = "Your RBC Direct Investing statement is ready".into();
+        let packs = ["money", "core"];
+        let alert = [ev("security_alert", 0.95), ev("marketing", 0.15)];
+        let d = decide(
+            &packs,
+            &facts,
+            &[alert.to_vec(), vec![ev("payment_related", 0.07)]].concat(),
+            &[],
+        );
+        assert_eq!(d.disposition(), Some(&riddle_core::Disposition::Filed));
+        assert_eq!(d.output.unwrap().strata, vec!["Finance".to_string()]);
+        let owed = [
+            ev("security_alert", 0.95),
+            ev("marketing", 0.15),
+            ev("payment_related", 0.80),
+        ];
+        let d = decide(&packs, &facts, &owed, &[]);
+        assert_ne!(d.disposition(), Some(&riddle_core::Disposition::Filed));
+    }
+
     #[test]
     fn a_job_alert_is_career_before_it_is_social() {
         let mut facts = bulk("social");

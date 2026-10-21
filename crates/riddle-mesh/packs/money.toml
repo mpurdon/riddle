@@ -1,6 +1,6 @@
 id = "money"
 name = "Money"
-version = 8
+version = 9
 area = "Money"
 summary = "Bills, renewals and amounts due become Pay or Do Finds; transfers and credit alerts are Know Finds; receipts and charges are Filed; donation appeals are kept apart from bills."
 band = "general"
@@ -91,6 +91,9 @@ WHEN NOT gmail_category = promotions AND NOT mailing_list AND (dkim_pass OR dmar
 END
 '''
 
+# v9: "Your RBC Direct Investing statement is ready" asks you to sign in, which
+# scored .95 as a security alert and made it a Know ahead of Bills. A statement
+# with no payment in it is Filed; one with a balance due stays a bill.
 [[meshes]]
 band = "specific"
 rank = 17
@@ -107,6 +110,8 @@ ELSE IF sender_domain IN list:invoice_senders AND subject CONTAINS "Invoice"
     → Find: Pay + Stratum: Finance
 ELSE IF sender_domain IN list:credit_bureaus
     → Find: Know + Stratum: Finance
+ELSE IF (subject CONTAINS "statement is ready" OR subject CONTAINS "estatement" OR subject CONTAINS "statement is available") AND payment_related@v1 < .30
+    → Filed + Stratum: Finance
 '''
 
 [[meshes]]
