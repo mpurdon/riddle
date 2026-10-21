@@ -1644,6 +1644,23 @@ mod tests {
     }
 
     #[test]
+    fn a_privacy_notice_is_filed_even_in_promotions_but_a_sale_is_not() {
+        let mut notice = bulk("promotions");
+        notice.list_unsubscribe = false;
+        notice.subject = "We're Updating Our Privacy Charter".into();
+        let d = decide(&["core"], &notice, &[], &[]);
+        assert_eq!(d.disposition(), Some(&riddle_core::Disposition::Filed));
+        assert_eq!(d.output.unwrap().strata, vec!["Notifications".to_string()]);
+        let mut sale = bulk("promotions");
+        sale.subject = "20% off everything this weekend".into();
+        let d = decide(&["core"], &sale, &[], &[]);
+        assert_ne!(
+            d.output.and_then(|o| o.strata.first().cloned()),
+            Some("Notifications".to_string())
+        );
+    }
+
+    #[test]
     fn a_job_alert_is_career_before_it_is_social() {
         let mut facts = bulk("social");
         facts.sender = "jobs-noreply@linkedin.com".into();

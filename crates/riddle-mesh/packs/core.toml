@@ -1,6 +1,6 @@
 id = "core"
 name = "Core"
-version = 5
+version = 6
 area = "Essentials"
 summary = "Never hides the people you protect, sets scams apart, surfaces mail from people you write to and real security alerts, and gives everything else a place to land."
 band = "specific"
@@ -159,6 +159,12 @@ ELSE IF meeting_related@v1 > .85 AND requires_response@v1 > .70
 # read past its numbers. Keyed by the sender alone, a registrar's one
 # reminder per domain replaced the other domains', and a ticket reply
 # replaced a renewal notice; a sender runs several notices at once.
+#
+# v6: a privacy or terms notice is Filed even in Promotions. A loyalty
+# programme's "Updating Our Privacy Charter" and a vendor's "Privacy
+# Statement and other legal terms" were Unresolved: neither carried bulk
+# headers, and Gmail files them under Promotions or Updates, which now counts
+# as automated here; a subject about privacy or terms is not a sale.
 [[meshes]]
 band = "fallback"
 rank = 4
@@ -170,7 +176,7 @@ All Digs
 
 ROUTES
 
-IF (automated_sender OR list_unsubscribe) AND NOT gmail_category = promotions AND (subject CONTAINS "terms of service" OR subject CONTAINS "terms of use" OR subject CONTAINS "privacy policy" OR subject CONTAINS "privacy notice" OR subject CONTAINS "legal update" OR subject CONTAINS "agreement")
+IF (automated_sender OR list_unsubscribe OR gmail_category = updates OR gmail_category = promotions) AND (subject CONTAINS "terms of service" OR subject CONTAINS "terms of use" OR subject CONTAINS "terms and conditions" OR subject CONTAINS "terms update" OR subject CONTAINS "privacy" OR subject CONTAINS "policy update" OR subject CONTAINS "policy changes" OR subject CONTAINS "legal update" OR subject CONTAINS "legal terms" OR subject CONTAINS "agreement")
     → Filed + Stratum: Notifications
 ELSE IF account_notification@v1 > .85 AND requires_action@v1 > .75 AND marketing@v1 < .70
     → Find: Do + Stratum: Notifications + Replaces: same subject
