@@ -745,8 +745,14 @@ where
         // Dispatch, timeout, construction: the network or the credential chain.
         None => (ErrorKind::LlmUnavailable, true),
     };
-    RiddleError::new(kind, format!("bedrock: {message}"))
-        .with_detail(serde_json::json!({"retryable": retryable, "code": code}))
+    // No service code means the request never got an answer: the network, or
+    // a credential chain that could not sign it (an SSO session that expired
+    // and was renewed since). Reloading the profile costs a file read, and the
+    // client otherwise keeps the failed chain until the app restarts.
+    let unanswered = code.is_none();
+    RiddleError::new(kind, format!("bedrock: {message}")).with_detail(
+        serde_json::json!({"retryable": retryable, "code": code, "staleCredential": unanswered}),
+    )
 }
 
 #[cfg(test)]
