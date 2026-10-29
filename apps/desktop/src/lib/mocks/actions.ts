@@ -4,6 +4,7 @@
  * PendingAction whose realArguments are what the user must see, executes on
  * confirm, appends Activity, records undo information and emits events.
  */
+import { atPlace } from './places'
 import { checkModelAccess, runBenchmark, runDirectorComparison } from './comparison'
 import type { Importance } from '@/bindings/Importance'
 import type { ActionInvocation } from '@/bindings/ActionInvocation'
@@ -108,6 +109,7 @@ export const ACTIONS: Record<string, Meta> = {
   pick_director_answer: m('Pick the best model answer to a replayed question', { reversible: true, minimumAutonomy: 'trusted' }),
   pin_place: m('Pin a label, Topic or mailbox to the top of the mail column', { reversible: true, minimumAutonomy: 'trusted' }),
   unpin_place: m('Unpin a place from the mail column', { reversible: true, minimumAutonomy: 'trusted' }),
+  mark_place_read: m('Mark every unread message in a label, Topic or mailbox as read', { reversible: true, projected: true, confirmation: 'in_place_undo' }),
   set_mailbox_writes: m('Choose what this dev build may write to the mailbox: hold, ask or allow', { reversible: true, risk: 'high', confirmation: 'press_hold' }),
   send_held_changes: m('Write the mailbox changes waiting in the outbox now', { externalSideEffect: true, risk: 'medium', confirmation: 'approval', minimumAutonomy: 'trusted' }),
   discard_held_changes: m('Drop the mailbox changes waiting in the outbox; Riddle keeps its decisions', { risk: 'medium', confirmation: 'approval', minimumAutonomy: 'trusted' }),
@@ -1222,6 +1224,12 @@ function execute(state: MockState, action: string, args: Args): Exec {
       if (!/^(all|(mailbox|label|topic):.+)$/.test(place)) throw err('invalid', `not a place: ${place}`)
       if (!state.pinnedPlaces.includes(place)) state.pinnedPlaces.push(place)
       return { result: { place }, summary: `Pinned ${place.replace(/^\w+:/, '')}`, undo: { state: 'not_undoable', reason: 'mock' } }
+    }
+    case 'mark_place_read': {
+      const place = str(args, 'place')
+      const hit = state.messages.filter((x) => x.labels.includes('UNREAD') && atPlace(state, x, place))
+      for (const x of hit) x.labels = x.labels.filter((l) => l !== 'UNREAD')
+      return { result: { marked: hit.length }, summary: `Marked ${plural(hit.length, 'message')} read in ${place.replace(/^\w+:/, '')}`, undo: { state: 'not_undoable', reason: 'mock' } }
     }
     case 'unpin_place': {
       const place = str(args, 'place')

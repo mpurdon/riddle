@@ -123,3 +123,4 @@ Output tokens 1,083,416 (of which 650,721 estimated for subagents), fresh input 
 | 64 | feat(money): a statement-is-ready notice with no payment in it is Filed under Finance before Security sees it (Money v9) | 166 | 23096 | 7343429 | 44 | 0 |
 | 65 | feat(core): a privacy or terms notice from Updates or Promotions is Filed under Notifications (Core v6) | 22 | 15753 | 4406377 | 22 | 0 |
 | 66 | fix(ai): a Bedrock call that got no answer reloads the AWS profile, so a renewed SSO login reconnects without a restart | 11381 | 8279 | 1739336 | 19 | 0 |
+| 67 | feat(mail): right-click a place in the mail column to open it, pin it or mark it all read (mark_place_read) | 90 | 20899 | 4764694 | 36 | 0 |

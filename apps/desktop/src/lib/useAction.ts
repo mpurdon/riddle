@@ -124,6 +124,7 @@ const DEFAULT_INVALIDATIONS: Record<string, QueryKey[]> = {
   pick_director_answer: [qk.comparison],
   pin_place: [qk.places],
   unpin_place: [qk.places],
+  mark_place_read: [qk.places, qk.messages, qk.summary],
   set_mailbox_writes: [qk.devArmed, qk.digs, qk.mailboxWrites],
   send_held_changes: [qk.mailboxWrites, qk.digs],
   discard_held_changes: [qk.mailboxWrites],

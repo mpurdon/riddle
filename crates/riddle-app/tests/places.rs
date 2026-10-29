@@ -137,3 +137,70 @@ async fn a_label_and_a_stratum_of_one_name_are_one_topic_and_pins_move_places_to
         "not a place"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marking_a_place_read_clears_its_unread_mail_only_and_undo_brings_it_back() {
+    let (app, ops) = common::boot_scripted(false, |_| {}).await;
+    let dig =
+        common::fixture_dig_synced(&app, &ops, "Personal", "me@gmail.com", 7, 8, json!({})).await;
+    let store = app.stores.dig(&dig.id).unwrap();
+    let ids = repo::messages::ids_since(
+        &store,
+        &(chrono::Utc::now() - chrono::Duration::days(3650)),
+        10_000,
+    )
+    .unwrap();
+    assert!(ids.len() >= 4, "the fixture account has mail");
+    repo::provider_labels::replace_all(
+        &store,
+        &[ProviderLabel {
+            id: "Label_1".into(),
+            name: "Receipts".into(),
+            managed_by_riddle: false,
+            system: false,
+        }],
+    )
+    .unwrap();
+    for id in &ids {
+        repo::messages::set_labels(&store, id, &["UNREAD".into()]).unwrap();
+    }
+    for id in &ids[..2] {
+        repo::messages::set_labels(&store, id, &["Label_1".into(), "UNREAD".into()]).unwrap();
+    }
+    let unread = |id: &MessageId| {
+        repo::messages::labels_of(&store, id)
+            .unwrap()
+            .contains(&"UNREAD".to_string())
+    };
+
+    let out = app
+        .runtime
+        .invoke_as_user("mark_place_read", json!({ "place": "label:Receipts" }))
+        .await
+        .unwrap();
+    assert!(
+        ids[..2].iter().all(|id| !unread(id)),
+        "the label's mail is read"
+    );
+    assert!(ids[2..].iter().all(unread), "mail elsewhere is left unread");
+    assert_eq!(out.result["marked"], 2);
+
+    let again = app
+        .runtime
+        .invoke_as_user("mark_place_read", json!({ "place": "label:Receipts" }))
+        .await
+        .unwrap();
+    assert_eq!(again.result["marked"], 0, "nothing left to mark");
+
+    app.runtime
+        .invoke_as_user(
+            "undo_activity",
+            json!({ "activityId": out.activity_id.unwrap() }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ids.iter().all(unread),
+        "undo marks the same mail unread again"
+    );
+}

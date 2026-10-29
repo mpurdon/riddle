@@ -11,7 +11,8 @@
  * first (Spool's scent of information). It collapses to icons with ⌘\ when
  * the list wants the width (Showalter), and `g l` reaches any place by name.
  * The fold and collapse states are this machine's preference; pins are
- * yours and go through the `pin_place` Action.
+ * yours and go through the `pin_place` Action. A right-click on a place
+ * opens what you can do with it: open it, pin it, mark it all read.
  */
 import { useState } from 'react'
 import { ChevronDown, ChevronRight, Inbox, Layers, Mails, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Send, Star, Tag } from 'lucide-react'
@@ -20,6 +21,7 @@ import type { MailPlaces } from '@/bindings/MailPlaces'
 import { cx, fmtInt } from '@/lib/format'
 import { keyHint } from '@/lib/shortcuts'
 import { useAction } from '@/lib/useAction'
+import { Menu } from '@/components/ui/Menu'
 import { Tip } from '@/components/ui/Tooltip'
 import { labelCounts, labelTree, leafName } from './places'
 
@@ -78,8 +80,9 @@ function PlaceRow({ row, active, onPlace, depth = 0, label, twisty, pinnable = r
   const { run } = useAction()
   const name = label ?? row.name
   const pin = () => void run(row.pinned ? 'unpin_place' : 'pin_place', { place: row.place })
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null)
   return (
-    <div className={cx('group relative flex h-7 items-center rounded-md text-sm', active ? 'bg-sand-2 font-medium text-ink' : 'text-ink-2 hover:bg-sand-2 hover:text-ink')} style={{ paddingLeft: 4 + depth * 14 }}>
+    <div onContextMenu={(e) => { e.preventDefault(); setAt({ x: e.clientX, y: e.clientY }) }} className={cx('group relative flex h-7 items-center rounded-md text-sm', active ? 'bg-sand-2 font-medium text-ink' : 'text-ink-2 hover:bg-sand-2 hover:text-ink')} style={{ paddingLeft: 4 + depth * 14 }}>
       {twisty !== undefined ? (
         <button type="button" className="grid size-4 shrink-0 place-items-center text-clay hover:text-ink [&>svg]:size-3" onClick={twisty?.toggle} aria-label={twisty ? `${twisty.open ? 'Fold' : 'Unfold'} ${name}` : undefined} tabIndex={twisty ? 0 : -1} disabled={!twisty}>
           {twisty ? twisty.open ? <ChevronDown /> : <ChevronRight /> : null}
@@ -95,6 +98,20 @@ function PlaceRow({ row, active, onPlace, depth = 0, label, twisty, pinnable = r
         ) : null}
         <Count row={row} />
       </button>
+      {at ? (
+        <Menu
+          label={`${name} actions`}
+          align="start"
+          open
+          onOpenChange={(o) => { if (!o) setAt(null) }}
+          trigger={<span aria-hidden className="pointer-events-none fixed size-px" style={{ left: at.x, top: at.y }} />}
+          items={[
+            { label: 'Open', onSelect: () => onPlace(row.place) },
+            { label: 'Mark all read', hint: row.unread ? fmtInt(row.unread) : undefined, hintKind: 'text', disabledReason: row.unread ? null : 'Nothing unread', onSelect: () => void run('mark_place_read', { place: row.place }) },
+            ...(pinnable ? [{ label: row.pinned ? 'Unpin' : 'Pin to the top', onSelect: pin }] : []),
+          ]}
+        />
+      ) : null}
       {pinnable ? (
         <button type="button" onClick={pin} aria-label={`${row.pinned ? 'Unpin' : 'Pin'} ${name}`} className="absolute right-1 hidden size-5 place-items-center rounded bg-sand-2 text-clay hover:text-ink group-focus-within:grid group-hover:grid [&>svg]:size-3">
           {row.pinned ? <PinOff /> : <Pin />}

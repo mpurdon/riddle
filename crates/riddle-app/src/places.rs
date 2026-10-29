@@ -21,6 +21,9 @@ use std::sync::Arc;
 /// The pins, a JSON array of place strings in the order they were pinned.
 pub const PINNED_KEY: &str = "mail.pinned";
 
+/// Gmail's label for mail not yet read.
+const UNREAD: &str = "UNREAD";
+
 /// Gmail's mailboxes the column always shows, in Gmail's order.
 const MAILBOXES: &[(&str, &str)] = &[("INBOX", "Inbox"), ("STARRED", "Starred"), ("SENT", "Sent")];
 
@@ -168,47 +171,7 @@ impl App {
     /// What a place means in one account, for the message query: `None`
     /// for all mail. A label this account does not have matches nothing.
     pub fn place_criteria(&self, dig: &DigId, place: &Place) -> Result<Option<PriorityCriteria>> {
-        let store = self.stores.dig(dig)?;
-        let ids_named = |pred: &dyn Fn(&str) -> bool| -> Result<Vec<String>> {
-            let named = repo::provider_labels::all(&store)?;
-            let mut ids: Vec<String> = named
-                .iter()
-                .filter(|l| pred(&l.name))
-                .map(|l| l.id.clone())
-                .collect();
-            // A label on stored mail the account's list has not named yet goes by its id.
-            if named.is_empty() || ids.is_empty() {
-                ids.extend(
-                    repo::provider_labels::counts(&store)?
-                        .into_keys()
-                        .filter(|id| pred(id)),
-                );
-            }
-            Ok(ids)
-        };
-        Ok(match place {
-            Place::All => None,
-            Place::Mailbox(id) => Some(PriorityCriteria {
-                labels: vec![id.clone()],
-                ..Default::default()
-            }),
-            Place::Label(name) => Some(PriorityCriteria {
-                labels: ids_named(&|n| n == name)?,
-                ..Default::default()
-            }),
-            Place::Topic(name) => {
-                let strata = repo::strata::list(&self.stores.index(), false)?
-                    .into_iter()
-                    .filter(|s| same_name(&s.name, name))
-                    .map(|s| s.name)
-                    .collect();
-                Some(PriorityCriteria {
-                    strata,
-                    labels: ids_named(&|n| same_name(n, name))?,
-                    ..Default::default()
-                })
-            }
-        })
+        criteria_in(&self.stores, dig, place)
     }
 
     /// The Inbox at a place: the filter, with the place resolved per account.
@@ -239,6 +202,56 @@ impl App {
             page,
         )
     }
+}
+
+/// `place_criteria` for callers that hold the stores, not the `App`: the
+/// Actions, which reach the app only through their services.
+fn criteria_in(
+    stores: &riddle_store::Stores,
+    dig: &DigId,
+    place: &Place,
+) -> Result<Option<PriorityCriteria>> {
+    let store = stores.dig(dig)?;
+    let ids_named = |pred: &dyn Fn(&str) -> bool| -> Result<Vec<String>> {
+        let named = repo::provider_labels::all(&store)?;
+        let mut ids: Vec<String> = named
+            .iter()
+            .filter(|l| pred(&l.name))
+            .map(|l| l.id.clone())
+            .collect();
+        // A label on stored mail the account's list has not named yet goes by its id.
+        if named.is_empty() || ids.is_empty() {
+            ids.extend(
+                repo::provider_labels::counts(&store)?
+                    .into_keys()
+                    .filter(|id| pred(id)),
+            );
+        }
+        Ok(ids)
+    };
+    Ok(match place {
+        Place::All => None,
+        Place::Mailbox(id) => Some(PriorityCriteria {
+            labels: vec![id.clone()],
+            ..Default::default()
+        }),
+        Place::Label(name) => Some(PriorityCriteria {
+            labels: ids_named(&|n| n == name)?,
+            ..Default::default()
+        }),
+        Place::Topic(name) => {
+            let strata = repo::strata::list(&stores.index(), false)?
+                .into_iter()
+                .filter(|s| same_name(&s.name, name))
+                .map(|s| s.name)
+                .collect();
+            Some(PriorityCriteria {
+                strata,
+                labels: ids_named(&|n| same_name(n, name))?,
+                ..Default::default()
+            })
+        }
+    })
 }
 
 fn place_arg(args: &Value) -> Result<Place> {
@@ -346,6 +359,149 @@ fn unpin(ctx: &ActionContext, place: &Place) -> Result<ActionResult> {
     ))
 }
 
+/// The unread mail at a place in one account, every page of it.
+fn unread_at(stores: &riddle_store::Stores, dig: &Dig, place: &Place) -> Result<Vec<MessageId>> {
+    let store = stores.dig(&dig.id)?;
+    let filter = MessageFilter {
+        label: Some(UNREAD.into()),
+        any_of: criteria_in(stores, &dig.id, place)?,
+        ..Default::default()
+    };
+    let mut ids = Vec::new();
+    let mut page = PageRequest {
+        cursor: None,
+        limit: Some(500),
+    };
+    loop {
+        let got = repo::messages::list(&store, &dig.id, &filter, &page)?;
+        ids.extend(got.items.into_iter().map(|m| m.id));
+        match got.next_cursor {
+            Some(c) => page.cursor = Some(c),
+            None => return Ok(ids),
+        }
+    }
+}
+
+/// Mark messages read or unread: the store now, Gmail through the outbox when
+/// the account's projection allows writes. UNREAD is a volatile label, so
+/// the store's copy is written here rather than waiting for the provider;
+/// a sync that finds Gmail's copy different (a Dig that never writes) keeps
+/// Gmail's, as it does for every label.
+fn set_unread(ctx: &ActionContext, dig: &Dig, ids: &[MessageId], unread: bool) -> Result<usize> {
+    let store = ctx.services.stores.dig(&dig.id)?;
+    let mut writes = Vec::new();
+    for id in ids {
+        let Some(m) = repo::messages::get(&store, &dig.id, id)? else {
+            continue;
+        };
+        let mut labels = m.labels.clone();
+        let has = labels.iter().any(|l| l == UNREAD);
+        if has == unread {
+            continue;
+        }
+        if unread {
+            labels.push(UNREAD.into());
+        } else {
+            labels.retain(|l| l != UNREAD);
+        }
+        if dig.projection != ProjectionMode::None {
+            let (add, remove) = match unread {
+                true => (vec![UNREAD.to_string()], vec![]),
+                false => (vec![], vec![UNREAD.to_string()]),
+            };
+            riddle_projection::outbox::enqueue(
+                &store,
+                &m,
+                &riddle_projection::plan::ProjectionPlan { add, remove },
+                if unread { "unread" } else { "read" },
+                Some(ctx.activity_id.as_str()),
+            )?;
+        }
+        writes.push((m.id, labels));
+    }
+    repo::messages::set_labels_many(&store, &writes)?;
+    if !writes.is_empty() {
+        ctx.services.emit(RiddleEvent::MessagesChanged {
+            dig_id: dig.id.clone(),
+            count: writes.len() as u64,
+        });
+        ctx.services.emit(RiddleEvent::SummaryChanged);
+    }
+    Ok(writes.len())
+}
+
+/// `mark_place_read`: every unread message at a place, read. Undo marks
+/// those same messages unread again.
+pub struct MarkPlaceRead;
+
+#[async_trait::async_trait]
+impl riddle_actions::Action for MarkPlaceRead {
+    fn meta(&self) -> ActionMeta {
+        riddle_actions::meta(
+            "mark_place_read",
+            "Mark every unread message in a label, Topic or mailbox as read",
+        )
+        .mutating()
+        .reversible()
+        .projected()
+        .risk(Risk::Low)
+        .confirm(ConfirmationPolicy::InPlaceUndo)
+        .autonomy(Autonomy::Act)
+        .build()
+    }
+    async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
+        let place = place_arg(&args)?;
+        let only: Option<DigId> = args
+            .get("digId")
+            .and_then(|v| v.as_str())
+            .map(|s| DigId(s.to_string()));
+        let mut marked: Vec<(DigId, Vec<MessageId>)> = Vec::new();
+        let mut total = 0;
+        for dig in repo::digs::list(&ctx.services.stores.index())? {
+            if dig.disabled || only.as_ref().is_some_and(|d| *d != dig.id) {
+                continue;
+            }
+            let ids = unread_at(&ctx.services.stores, &dig, &place)?;
+            let n = set_unread(ctx, &dig, &ids, false)?;
+            if n > 0 {
+                total += n;
+                marked.push((dig.id.clone(), ids));
+            }
+        }
+        Ok(ActionResult::ok(
+            json!({ "marked": total }),
+            format!(
+                "Marked {} read in {}",
+                riddle_core::text::plural(total, "message"),
+                place_label(&place)
+            ),
+        )
+        .with_inputs(json!({ "place": place, "count": total }))
+        .with_undo(json!({ "marked": marked }), "Mark unread again"))
+    }
+    async fn undo(&self, ctx: &ActionContext, restore: Value) -> Result<ActionResult> {
+        let marked: Vec<(DigId, Vec<MessageId>)> =
+            serde_json::from_value(restore.get("marked").cloned().unwrap_or(json!([])))?;
+        let mut total = 0;
+        for (dig_id, ids) in &marked {
+            if let Some(dig) = repo::digs::get(&ctx.services.stores.index(), dig_id)? {
+                total += set_unread(ctx, &dig, ids, true)?;
+            }
+        }
+        Ok(ActionResult::ok(
+            json!({ "unread": total }),
+            format!(
+                "Marked {} unread again",
+                riddle_core::text::plural(total, "message")
+            ),
+        ))
+    }
+}
+
 pub fn actions() -> Vec<Arc<dyn riddle_actions::Action>> {
-    vec![Arc::new(PinPlace), Arc::new(UnpinPlace)]
+    vec![
+        Arc::new(PinPlace),
+        Arc::new(UnpinPlace),
+        Arc::new(MarkPlaceRead),
+    ]
 }
