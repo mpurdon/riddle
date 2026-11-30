@@ -258,6 +258,7 @@ export function jobKindLabel(kind: Job['kind']): string {
     shadow_evaluation: 'Shadow evaluation',
     temporal_sift: 'Temporal Sift',
     maintenance: 'Maintenance',
+    send_scheduled: 'Sending scheduled mail',
   }
   return names[kind] ?? titleCase(kind)
 }

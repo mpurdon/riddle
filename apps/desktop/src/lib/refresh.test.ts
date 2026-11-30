@@ -8,7 +8,7 @@ import type { MessageSummary } from '@/bindings/MessageSummary'
 import type { Page } from '@/bindings/Page'
 import { messageSummary } from '@/test/fixtures'
 import { qk } from './api'
-import { addStrataToRows, dropMessageRows } from './refresh'
+import { addStrataToRows, dropMessageRows, setLabelsOnRows } from './refresh'
 
 const row = (id: string, strata: string[] = []) => messageSummary({ id, threadId: `t_${id}`, subject: `Subject ${id}`, strata })
 
@@ -52,6 +52,23 @@ describe('a paged message list after an Action', () => {
     expect(inbox.pages[0]).toBe(before.pages[0])
     addStrataToRows(qc, new Set(['c']), ['Receipts'])
     expect(qc.getQueryData<Pages>(INBOX)!.pages[1].items[0].strata).toEqual(['Receipts', 'Travel'])
+  })
+
+  it('sets the read state and the star on the rows named, and on the open message, leaving the rest as they were', () => {
+    const qc = lists()
+    qc.setQueryData<Pages>(INBOX, (old) => ({ ...old!, pages: [{ ...old!.pages[0], items: [row('a'), { ...row('b'), labels: ['INBOX', 'UNREAD'] }] }, ...old!.pages.slice(1)] }))
+    const before = qc.getQueryData<Pages>(INBOX)!
+    qc.setQueryData(qk.message('dig-1', 'b'), { id: 'b', labels: ['INBOX', 'UNREAD'] })
+    setLabelsOnRows(qc, new Set(['b']), { remove: ['UNREAD'] })
+    const inbox = qc.getQueryData<Pages>(INBOX)!
+    expect(inbox.pages[0].items[1].labels).toEqual(['INBOX'])
+    expect(inbox.pages[1]).toBe(before.pages[1])
+    expect(qc.getQueryData<{ labels: string[] }>(qk.message('dig-1', 'b'))!.labels).toEqual(['INBOX'])
+    // A star added twice is one star; a row already as asked is not rewritten.
+    setLabelsOnRows(qc, new Set(['a']), { add: ['STARRED'] })
+    setLabelsOnRows(qc, new Set(['a']), { add: ['STARRED'] })
+    expect(qc.getQueryData<Pages>(INBOX)!.pages[0].items[0].labels).toEqual(['STARRED'])
+    expect(qc.getQueryState(SPOIL)!.dataUpdateCount).toBe(1)
   })
 
 })

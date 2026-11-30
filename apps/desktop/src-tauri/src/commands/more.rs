@@ -6,7 +6,11 @@ use riddle_errors::Result;
 use serde_json::{json, Value};
 use tauri::State;
 
-async fn route(state: &State<'_, AppState>, command: &str, args: Value) -> Result<Value> {
+pub(crate) async fn route(
+    state: &State<'_, AppState>,
+    command: &str,
+    args: Value,
+) -> Result<Value> {
     riddle_app::dispatch::call(&state.app, command, args).await
 }
 

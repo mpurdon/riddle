@@ -48,11 +48,14 @@ impl GmailProvider {
         Ok(list)
     }
 
+    fn rfc822(&self, m: &OutgoingMessage) -> String {
+        let id = new_message_id(&m.from.email);
+        build_rfc822(m, &id, chrono::Utc::now())
+    }
+
     fn raw(&self, m: &OutgoingMessage) -> String {
         use base64::Engine;
-        let id = new_message_id(&m.from.email);
-        let rfc822 = build_rfc822(m, &id, chrono::Utc::now());
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rfc822.as_bytes())
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.rfc822(m).as_bytes())
     }
 }
 
@@ -247,16 +250,34 @@ impl MailProvider for GmailProvider {
     }
 
     async fn send(&self, message: &OutgoingMessage) -> Result<SentMessage> {
+        self.send_with_progress(message, &|_, _| {}).await
+    }
+
+    /// Raw `messages.send` up to `RESUMABLE_ABOVE` of attachments (fine to
+    /// ~35 MB of request), the resumable upload with progress beyond it.
+    async fn send_with_progress(
+        &self,
+        message: &OutgoingMessage,
+        progress: riddle_mail::provider::SendProgress<'_>,
+    ) -> Result<SentMessage> {
         if message.recipients().is_empty() {
             return Err(RiddleError::invalid(
                 "a message needs at least one recipient",
             ));
         }
-        let raw = self.raw(message);
-        let m = self
-            .client
-            .send_message(&raw, message.thread_provider_id.as_deref())
-            .await?;
+        let thread = message.thread_provider_id.as_deref();
+        let m = if message.attachment_bytes() > crate::client::RESUMABLE_ABOVE {
+            let rfc822 = self.rfc822(message);
+            self.client
+                .send_message_resumable(rfc822.as_bytes(), thread, progress)
+                .await?
+        } else {
+            let raw = self.raw(message);
+            let m = self.client.send_message(&raw, thread).await?;
+            let total = message.attachment_bytes();
+            progress(total, total);
+            m
+        };
         Ok(SentMessage {
             thread_provider_id: m.thread_id.unwrap_or_else(|| m.id.clone()),
             provider_id: m.id,
@@ -268,6 +289,16 @@ impl MailProvider for GmailProvider {
             self.client.trash(id).await?;
         }
         Ok(())
+    }
+
+    async fn get_attachment(
+        &self,
+        message_provider_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>> {
+        self.client
+            .get_attachment(message_provider_id, attachment_id)
+            .await
     }
 
     async fn search(&self, query: &str, max: u32) -> Result<Vec<MessageRef>> {

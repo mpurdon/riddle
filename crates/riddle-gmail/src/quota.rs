@@ -26,6 +26,7 @@ pub mod cost {
     pub const DRAFT_UPDATE: u32 = 15;
     pub const DRAFT_DELETE: u32 = 10;
     pub const TRASH: u32 = 5;
+    pub const ATTACHMENT_GET: u32 = 5;
 }
 
 const BURST_SECONDS: f64 = 2.0;

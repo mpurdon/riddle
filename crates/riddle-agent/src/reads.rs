@@ -83,6 +83,28 @@ pub trait DirectorReads: Send + Sync {
             "mesh_corrections is not available here",
         ))
     }
+    /// `{ q, digId?, limit? }` -> `Recipient[]`: names and addresses only,
+    /// so the result is trusted.
+    async fn find_people(&self, _scope: &ReadScope, _args: Value) -> Result<Value> {
+        Err(RiddleError::invalid("find_people is not available here"))
+    }
+    /// `{ digId? }` -> `Draft[]`.
+    async fn list_drafts(&self, _scope: &ReadScope, _args: Value) -> Result<Value> {
+        Err(RiddleError::invalid("list_drafts is not available here"))
+    }
+    /// -> `Draft`.
+    async fn get_draft(
+        &self,
+        _scope: &ReadScope,
+        _dig_id: &DigId,
+        _draft_id: &str,
+    ) -> Result<Value> {
+        Err(RiddleError::invalid("get_draft is not available here"))
+    }
+    /// -> `Draft[]` with `sendAt` set, across Digs.
+    async fn list_scheduled(&self, _scope: &ReadScope, _args: Value) -> Result<Value> {
+        Err(RiddleError::invalid("list_scheduled is not available here"))
+    }
 }
 
 /// Sized handle for `Services::insert`, like `ProjectionHookHandle`.
@@ -211,5 +233,20 @@ impl DirectorReads for ScriptedReads {
             "decide_preview",
             serde_json::json!({"digId": dig_id, "messageId": message_id}),
         )
+    }
+    async fn find_people(&self, _scope: &ReadScope, args: Value) -> Result<Value> {
+        self.next("find_people", args)
+    }
+    async fn list_drafts(&self, _scope: &ReadScope, args: Value) -> Result<Value> {
+        self.next("list_drafts", args)
+    }
+    async fn get_draft(&self, _scope: &ReadScope, dig_id: &DigId, draft_id: &str) -> Result<Value> {
+        self.next(
+            "get_draft",
+            serde_json::json!({"digId": dig_id, "draftId": draft_id}),
+        )
+    }
+    async fn list_scheduled(&self, _scope: &ReadScope, args: Value) -> Result<Value> {
+        self.next("list_scheduled", args)
     }
 }

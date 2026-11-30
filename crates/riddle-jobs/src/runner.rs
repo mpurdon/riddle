@@ -578,7 +578,8 @@ impl Runner {
     }
 
     /// For tests and shutdown: tick until nothing is running or queued
-    /// (paused and held jobs do not count), up to `timeout`.
+    /// (paused and held jobs do not count, nor does a job waiting for its
+    /// due time), up to `timeout`.
     pub async fn run_until_idle(self: &Arc<Self>, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -587,11 +588,10 @@ impl Runner {
             settled.as_mut().enable();
             self.tick();
             let idle = self.running.lock().is_empty()
-                && self
-                    .queue
-                    .active()
-                    .iter()
-                    .all(|j| matches!(j.status, JobStatus::Paused { .. }));
+                && self.queue.active().iter().all(|j| {
+                    matches!(j.status, JobStatus::Paused { .. })
+                        || self.queue.is_waiting_for_due(&j.id)
+                });
             if idle {
                 return true;
             }

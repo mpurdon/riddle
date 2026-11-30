@@ -91,6 +91,31 @@ impl ActionResult {
     }
 }
 
+/// Messages a bulk mail Action may touch before it asks, whoever asks. Up to
+/// this many, the tier is the Action's own (in-place undo); above it, a
+/// two-step confirmation that shows the count, for the user and for every
+/// agent alike. "Mark everything read" over three thousand messages should
+/// say three thousand before it runs (`docs/DAILY_DRIVER_PLAN.md` §11).
+pub const BULK_ASK_AT: usize = 200;
+
+/// The tier for a bulk mail Action given its `messageIds`: `base` up to
+/// `BULK_ASK_AT` messages, `TwoStep` above it. An Action whose tier is
+/// already stricter keeps it.
+pub fn bulk_confirmation(
+    args: &Value,
+    base: riddle_core::ConfirmationPolicy,
+) -> riddle_core::ConfirmationPolicy {
+    use riddle_core::ConfirmationPolicy::*;
+    let n = args
+        .get("messageIds")
+        .and_then(|v| v.as_array())
+        .map_or(0, |a| a.len());
+    match base {
+        None | InPlaceUndo if n > BULK_ASK_AT => TwoStep,
+        other => other,
+    }
+}
+
 /// What the confirmation dialog shows: the Action layer's real arguments.
 #[derive(Debug, Clone)]
 pub struct Preview {

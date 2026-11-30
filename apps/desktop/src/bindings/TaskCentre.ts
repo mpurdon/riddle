@@ -2,6 +2,7 @@
 import type { DigStatusRow } from "./DigStatusRow";
 import type { Job } from "./Job";
 import type { OverallStatus } from "./OverallStatus";
+import type { PollingStatus } from "./PollingStatus";
 import type { ServiceHealth } from "./ServiceHealth";
 
 /**
@@ -30,4 +31,10 @@ booting?: string,
  * Why the core did not start, when boot failed; the first seconds
  * otherwise read as "Starting" for ever (19 Oct 2026).
  */
-bootError?: string, };
+bootError?: string, 
+/**
+ * The poll cadence the sync loop is in and when a sync last heard
+ * from the provider ("Idle, checking every 5 min · heard 2 min ago";
+ * DAILY_DRIVER_PLAN §9). `None` before the loop has run.
+ */
+polling?: PollingStatus, };

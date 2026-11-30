@@ -305,6 +305,19 @@ impl App {
         self.services.insert(triggers.clone());
         self.services.insert(finds.clone());
         self.services.insert(outbox.clone());
+        // Files on the way out: under the data directory, a temporary one
+        // for an in-memory app; forwarded files come through the
+        // received-attachment cache (`attachments.rs`).
+        let draft_files = Arc::new(match &self.config.data_dir {
+            Some(d) => riddle_mail::DraftFiles::new(d.join("drafts")),
+            None => riddle_mail::DraftFiles::temp(),
+        });
+        self.services.insert(draft_files.clone());
+        self.services
+            .insert(Arc::new(riddle_mail::AttachmentSourceHandle(Arc::new(
+                crate::attachments::CachedAttachmentSource(Arc::downgrade(self)),
+            ))));
+        self.sweep_draft_files(&draft_files);
         self.services
             .insert(Arc::new(ProjectionHookHandle(projection)));
 
@@ -328,6 +341,7 @@ impl App {
                 .chain(crate::actions::actions())
                 .chain(crate::comparison::actions())
                 .chain(crate::places::actions())
+                .chain(crate::mail_state::actions())
             {
                 reg.register(a);
             }

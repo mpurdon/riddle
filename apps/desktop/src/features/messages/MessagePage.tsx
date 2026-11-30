@@ -10,7 +10,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { ArrowLeft, ChevronDown, ChevronUp, Clock, Flag, Forward, Reply, ReplyAll, ShieldAlert } from 'lucide-react'
+import { AppWindow, ArrowLeft, ChevronDown, ChevronUp, Clock, Flag, Forward, Mail, MailOpen, Printer, Reply, ReplyAll, ShieldAlert, Star, StarOff, Trash2 } from 'lucide-react'
 import type { Disposition } from '@/bindings/Disposition'
 import type { Importance } from '@/bindings/Importance'
 import type { Message } from '@/bindings/Message'
@@ -24,7 +24,9 @@ import { dispositionLabel, findTypeLabel, FIND_TYPES, followUpArgs, IMPORTANCES,
 import { keyHint } from '@/lib/shortcuts'
 import { useAction, useLastUndoable } from '@/lib/useAction'
 import { useShortcuts } from '@/lib/useShortcuts'
+import { messageRoute, openMessageWindow, printMessage } from '@/lib/window'
 import { Button } from '@/components/ui/Button'
+import { InviteCard } from '@/components/InviteCard'
 import { Chip } from '@/components/ui/Chip'
 import { Menu, type MenuItem } from '@/components/ui/Menu'
 import { Note } from '@/components/ui/Note'
@@ -34,6 +36,7 @@ import { AuthChip, CopyCode, CopyMessageLink, CopySubject, DevOverlay, Dispositi
 import { useComposerActions } from './composer'
 import { ActionHelpButton } from '@/components/ActionHelp'
 import { FollowUpOverlay, SnoozeOverlay } from '@/components/OverlayList'
+import { useMarkReadOnOpen } from './markRead'
 import { messagePath, queuePosition, readQueue } from './queue'
 
 /** Threads longer than this get Expand all / Collapse all / Jump to latest. */
@@ -64,9 +67,11 @@ export default function MessagePage() {
   const [openIds, setOpenIds] = useState<Set<string>>(new Set([messageId]))
   useEffect(() => setOpenIds(new Set([messageId])), [messageId])
   useEffect(() => {
-    if (msg.data && params.get('reply') === '1') reply(msg.data)
+    // `?reply=1` from r on a list, `?reply=all` from a.
+    const r = params.get('reply')
+    if (msg.data && (r === '1' || r === 'all')) reply(msg.data, r === 'all')
     if (msg.data && params.get('forward') === '1') forward(msg.data)
-  }, [msg.data]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [msg.data?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   // Opened with #why (w on a list): land on the card once there is one.
   useEffect(() => {
     if (location.hash === '#why' && (ex.data || ex.error)) document.getElementById('why')?.scrollIntoView({ block: 'start' })
@@ -82,24 +87,45 @@ export default function MessagePage() {
   }
 
   const m = msg.data
+  const disposition = ex.data?.disposition ?? row?.disposition ?? null
   const correct = (d: Disposition) => m && run('set_disposition', { digId, messageId, disposition: d, findType: d.kind === 'find' ? d.find_type : undefined }, { digId })
   const followUp = (dueAt: string | null) => m && run('set_disposition', followUpArgs(digId, messageId, dueAt), { digId })
+  /** One of the message verbs on this message alone. */
+  const act = (action: string, extra: Record<string, unknown> = {}) => m && run(action, { digId, messageIds: [messageId], ...extra }, { digId })
+  const unread = !!m && m.labels.includes('UNREAD')
+  const starred = !!m && m.labels.includes('STARRED')
+  const inSpam = !!m && m.labels.includes('SPAM')
+  // Opening the page counts as reading: the dwell runs once the message and its verdict are here, never for Spoil or Contamination.
+  useMarkReadOnOpen(m ? { digId, id: messageId, labels: m.labels, disposition } : null, !!m && !ex.isPending)
+  // ⌘P prints the open message's frame; ⌘O opens this message in its own window (the main window, with Back, while the shell permission is pending).
+  const print = () => printMessage(document.getElementById(`msg-${messageId}`) ?? document)
+  const openWindow = async () => {
+    if (!m) return
+    const how = await openMessageWindow(digId, messageId, m.subject || '(no subject)')
+    if (how === 'here') nav(messageRoute(digId, messageId))
+  }
   useShortcuts('messages', {
-    archive: () => m && run('archive_messages', { digId, messageIds: [messageId] }, { digId }),
-    spoil: () => m && run('move_to_spoil', { digId, messageIds: [messageId] }, { digId }),
-    contamination: () => m && run('mark_contamination', { digId, messageIds: [messageId] }, { digId }),
+    print,
+    open_window: () => void openWindow(),
+    archive: () => void act('archive_messages'),
+    spoil: () => void act('move_to_spoil'),
+    contamination: () => void act('mark_contamination'),
     label: () => setStrataOpen(true),
     snooze_message: () => m && setSnoozeOpen(true),
     follow_up: () => m && setFollowUpOpen(true),
     reply: () => m && reply(m),
+    reply_all: () => m && reply(m, true),
     forward: () => m && forward(m),
+    mark_read: () => void act('mark_read'),
+    mark_unread: () => void act('mark_unread'),
+    star: () => void act('star_messages', { starred: !starred }),
+    trash: () => void act('move_to_trash'),
     why_message: () => document.getElementById('why')?.scrollIntoView({ block: 'start' }),
     next_message: hasQueue ? () => go(1) : undefined,
     prev_message: hasQueue ? () => go(-1) : undefined,
   })
   if (msg.error) return <ErrorCard error={msg.error} onRetry={() => msg.refetch()} />
   if (!m) return <div className="p-6 text-sm text-clay">Loading message…</div>
-  const disposition = ex.data?.disposition ?? row?.disposition ?? null
   const isContamination = disposition?.kind === 'contamination'
   const correctTo = (d: Disposition, label: string, danger = false): MenuItem => ({ label, danger, onSelect: () => void correct(d), disabledReason: sameDisposition(disposition, d) ? 'Current' : null })
   const correctItems: (MenuItem | 'separator')[] = [
@@ -108,6 +134,10 @@ export default function MessagePage() {
     correctTo({ kind: 'filed' }, 'Filed'),
     correctTo({ kind: 'spoil' }, 'Spoil'),
     correctTo({ kind: 'contamination' }, 'Contamination', true),
+    'separator',
+    // Spam is Contamination that Gmail learns too; deliberate, so a menu item and never a key.
+    { label: 'Report spam: Contamination, and Gmail learns', danger: true, onSelect: () => void act('report_spam'), disabledReason: inSpam ? "Already in Gmail's Spam" : null },
+    ...(inSpam ? [{ label: "Not spam: out of Gmail's Spam, back to Sift", onSelect: () => void act('not_spam') }] : []),
   ]
   // "Always do this": the decision on this message becomes a rule for its sender or domain in Your corrections.
   const domain = m.from.email.includes('@') ? m.from.email.slice(m.from.email.lastIndexOf('@') + 1).toLowerCase() : ''
@@ -177,7 +207,7 @@ export default function MessagePage() {
             <Button size="sm" icon={<Reply />} onClick={() => reply(m)} title={`Reply (${keyHint('reply')})`}>
               Reply
             </Button>
-            <Button size="sm" icon={<ReplyAll />} onClick={() => reply(m, true)} title="Reply to the sender and everyone on the message">
+            <Button size="sm" icon={<ReplyAll />} onClick={() => reply(m, true)} title={`Reply to the sender and everyone on the message (${keyHint('reply_all')})`}>
               Reply all
             </Button>
             <Button size="sm" icon={<Forward />} onClick={() => forward(m)} title={`Forward (${keyHint('forward')})`}>
@@ -191,9 +221,20 @@ export default function MessagePage() {
             <Button size="sm" variant="ghost" onClick={() => setStrataOpen(true)} title={`Add a Stratum (${keyHint('label')})`}>
               Stratum
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => void run('archive_messages', { digId, messageIds: [messageId] }, { digId })} title={`Archive: record as Filed (${keyHint('archive')})`}>
+            <Button size="sm" variant="ghost" onClick={() => void act('archive_messages')} title={`Archive: record as Filed (${keyHint('archive')})`}>
               Archive
             </Button>
+            <Button size="sm" variant="ghost" icon={unread ? <MailOpen /> : <Mail />} onClick={() => void act(unread ? 'mark_read' : 'mark_unread')} title={unread ? `Mark as read (${keyHint('mark_read')})` : `Mark as unread (${keyHint('mark_unread')})`}>
+              {unread ? 'Read' : 'Unread'}
+            </Button>
+            <Button size="sm" variant="ghost" icon={starred ? <StarOff /> : <Star />} onClick={() => void act('star_messages', { starred: !starred })} title={`${starred ? 'Unstar' : 'Star'}: Gmail's star; the Priority inbox picks starred mail up (${keyHint('star')})`}>
+              {starred ? 'Unstar' : 'Star'}
+            </Button>
+            <Button size="sm" variant="ghost" icon={<Trash2 />} onClick={() => void act('move_to_trash')} title={`Move to Gmail's Trash; Undo puts it back (${keyHint('trash')})`}>
+              Trash
+            </Button>
+            <Button size="sm" variant="ghost" icon={<Printer />} onClick={print} title={`Print the message (${keyHint('print')})`} aria-label="Print" />
+            <Button size="sm" variant="ghost" icon={<AppWindow />} onClick={() => void openWindow()} title={`Open the message in its own window (${keyHint('open_window')})`} aria-label="Open in its own window" />
             <ActionHelpButton group="message" digId={digId} />
           </>
         }
@@ -227,6 +268,8 @@ export default function MessagePage() {
                 m={node.message}
                 open={openIds.has(node.message.id)}
                 current={node.message.id === messageId}
+                disposition={node.message.id === messageId ? disposition : null}
+                reason={node.message.id === messageId ? (ex.data?.reason ?? null) : null}
                 onToggle={() =>
                   setOpenIds((s) => {
                     const n = new Set(s)
@@ -278,7 +321,8 @@ export default function MessagePage() {
   )
 }
 
-function ThreadMessage({ m, open, current, onToggle }: { m: Message; open: boolean; current: boolean; onToggle: () => void }) {
+// The current message's disposition and reason reach its attachment chips, for the Open confirmation; the thread's other messages carry their own decisions, which this page does not load.
+function ThreadMessage({ m, open, current, disposition, reason, onToggle }: { m: Message; open: boolean; current: boolean; disposition: Disposition | null; reason: string | null; onToggle: () => void }) {
   const nameOf = useLabelName()
   return (
     <article id={`msg-${m.id}`} className={cx('rounded-md border', current ? 'border-ochre/50' : 'border-line')}>
@@ -320,8 +364,9 @@ function ThreadMessage({ m, open, current, onToggle }: { m: Message; open: boole
             <dt className="text-clay">Labels</dt>
             <dd>{m.labels.map((l) => nameOf(l, m.digId)).join(', ') || '—'}</dd>
           </dl>
-          <MessageBody html={m.bodyHtml} text={m.bodyText} />
-          <AttachmentChips attachments={m.attachments} showType className="mt-3" />
+          {current ? <InviteCard digId={m.digId} messageId={m.id} attachments={m.attachments} /> : null}
+          <MessageBody html={m.bodyHtml} text={m.bodyText} digId={m.digId} messageId={m.id} />
+          <AttachmentChips attachments={m.attachments} digId={m.digId} messageId={m.id} showType className="mt-3" disposition={disposition} reason={reason} />
         </div>
       ) : null}
     </article>

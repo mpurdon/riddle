@@ -11,7 +11,7 @@
  * can see that, and a page binds only the scopes it stands in.
  */
 
-export type ShortcutScope = 'global' | 'list' | 'finds' | 'messages' | 'meshes' | 'director' | 'review'
+export type ShortcutScope = 'global' | 'list' | 'finds' | 'messages' | 'meshes' | 'director' | 'review' | 'composer'
 
 export interface Shortcut {
   id: string
@@ -30,6 +30,7 @@ export const SCOPE_LABELS: Record<ShortcutScope, string> = {
   review: 'Spoil, Contamination, Unresolved and the Shadow review',
   meshes: 'Meshes',
   director: 'Director',
+  composer: 'The composer',
 }
 
 export const SHORTCUTS: Shortcut[] = [
@@ -74,11 +75,19 @@ export const SHORTCUTS: Shortcut[] = [
   { id: 'go_place', keys: 'g l', label: 'Go to a label or Topic (opens the picker)', scope: 'messages' },
   { id: 'toggle_mail_column', keys: 'mod+\\', label: 'Collapse or expand the mail column', scope: 'messages' },
   { id: 'reply', keys: 'r', label: 'Reply', scope: 'messages' },
+  { id: 'reply_all', keys: 'a', label: 'Reply to all', scope: 'messages' },
   { id: 'forward', keys: 'f', label: 'Forward', scope: 'messages' },
+  { id: 'mark_read', keys: 'shift+i', label: 'Mark as read', scope: 'messages' },
+  { id: 'mark_unread', keys: 'shift+u', label: 'Mark as unread', scope: 'messages' },
+  { id: 'star', keys: 'shift+s', label: 'Star or unstar', scope: 'messages' },
+  { id: 'trash', keys: 'backspace', also: 'delete', label: "Move to Gmail's Trash", scope: 'messages' },
   { id: 'follow_up', keys: 'shift+f', label: 'Follow up by… (opens the date picker; a Find until a reply arrives)', scope: 'messages' },
   { id: 'why_message', keys: 'w', label: 'Why? Show the explanation', scope: 'messages' },
   { id: 'next_message', keys: 'n', label: 'Next message (on the message page)', scope: 'messages' },
   { id: 'prev_message', keys: 'p', label: 'Previous message (on the message page)', scope: 'messages' },
+  { id: 'quick_look', keys: 'space', label: 'Quick Look the focused attachment', scope: 'messages' },
+  { id: 'print', keys: 'mod+p', label: 'Print the message', scope: 'messages' },
+  { id: 'open_window', keys: 'mod+o', label: 'Open the message in its own window', scope: 'messages' },
 
   { id: 'not_spoil', keys: 'n', label: 'Not Spoil / Restore (Spoil and Contamination)', scope: 'review' },
   { id: 'never_hidden', keys: 'h', label: 'Never hide this sender', scope: 'review' },
@@ -98,6 +107,10 @@ export const SHORTCUTS: Shortcut[] = [
   { id: 'proposal_apply', keys: '1', label: 'Apply the selected proposal', scope: 'director' },
   { id: 'proposal_adjust', keys: '2', label: 'Adjust the selected proposal in the Mesh editor', scope: 'director' },
   { id: 'proposal_decline', keys: '3', label: 'Decline the selected proposal', scope: 'director' },
+
+  { id: 'send', keys: 'mod+enter', label: 'Send the message (with the undo-send delay on, the toast gives you the seconds to undo; off, the dialog shows the real recipients first)', scope: 'composer' },
+  { id: 'send_later', keys: 'mod+shift+enter', label: 'Send later (opens the picker)', scope: 'composer' },
+  { id: 'pop_out', keys: 'mod+shift+o', label: 'Pop the composer out into its own window', scope: 'composer' },
 ]
 
 export interface ParsedKeys {
@@ -134,6 +147,8 @@ const KEY_NAMES: Record<string, string> = {
   enter: '↵',
   escape: 'Esc',
   space: 'Space',
+  backspace: '⌫',
+  delete: 'Del',
 }
 
 /** The human form for the help sheet: "g f", "⇧X", "⌘K". A letter under a modifier reads as the keycap. */

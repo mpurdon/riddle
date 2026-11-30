@@ -22,7 +22,7 @@
 import { NeverHideButton } from '@/components/NeverHideButton'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { AlertTriangle, Trash2, Undo2 } from 'lucide-react'
+import { AlertTriangle, PackageX, ShieldOff, Trash2, Undo2 } from 'lucide-react'
 import type { MessageSummary } from '@/bindings/MessageSummary'
 import { cx, num, plural } from '@/lib/format'
 import { useLevelTip } from '@/lib/level'
@@ -42,7 +42,7 @@ import { SnoozeOverlay } from '@/components/OverlayList'
 import { targetLabel } from '@/features/finds/model'
 import { domainOf, guardLine, neverLabel, senderKey, type CorrectionKind, type CorrectionScope as RuleScope } from '@/features/rules/yourCorrections'
 import { CorrectionSheet, type CorrectionScope } from './CorrectionSheet'
-import { MessageList } from './MessageList'
+import { isStarred, MessageList } from './MessageList'
 import { PreviewAside, scrollToPreviewWhy } from './MessagePreview'
 import { SenderList } from './SenderList'
 import { openFromList } from './queue'
@@ -220,6 +220,15 @@ export function ReviewPage({ kind }: { kind: 'spoil' | 'contamination' }) {
     await runPerDig(actions, targets(), action, extra)
     list.clear()
   }
+  /** Contamination rows Gmail also calls spam; "Not spam" takes them out and back to Sift. */
+  const inSpam = (ms: MessageSummary[]) => ms.filter((m) => m.labels.includes('SPAM'))
+  const notSpam = async () => {
+    const ms = inSpam(targets())
+    if (!ms.length) return
+    await runPerDig(actions, ms, 'not_spam')
+    levelTip('correction')
+    list.clear()
+  }
   const showWhy = () => scrollToPreviewWhy(() => cur && open(cur, '#why'))
   useShortcuts(SCOPES, {
     not_spoil: () => targets().length && setSheetOpen(true),
@@ -230,6 +239,11 @@ export function ReviewPage({ kind }: { kind: 'spoil' | 'contamination' }) {
     contamination: isSpoil ? () => void bulk('mark_contamination') : undefined,
     label: () => targets().length && setStrataOpen(true),
     snooze_message: () => targets().length && setSnoozeOpen(true),
+    // The fast actions work here too; only the dwell leaves hidden mail unread.
+    mark_read: () => void bulk('mark_read'),
+    mark_unread: () => void bulk('mark_unread'),
+    star: () => void bulk('star_messages', { starred: !(targets().length && targets().every(isStarred)) }),
+    trash: () => void bulk('move_to_trash'),
     why_message: showWhy,
   })
   const verb = isSpoil ? 'Not Spoil' : 'Restore'
@@ -238,7 +252,7 @@ export function ReviewPage({ kind }: { kind: 'spoil' | 'contamination' }) {
   if (q.error) return <ErrorCard error={q.error} onRetry={() => q.refetch()} />
   const emptyState = (
     <EmptyState
-      icon={isSpoil ? <Trash2 /> : <AlertTriangle />}
+      icon={isSpoil ? <PackageX /> : <AlertTriangle />}
       title={isSpoil ? 'Spoil is empty.' : 'No Contamination.'}
       body={isSpoil ? 'Nothing has been moved to Spoil for this account yet. During the Shadow Period, Riddle only proposes; see the Summary for what it would have done.' : 'No mail failed the evidence checks: Gmail spam verdict, authentication, lookalike domains, first-time senders asking for money or credentials.'}
     />
@@ -261,9 +275,14 @@ export function ReviewPage({ kind }: { kind: 'spoil' | 'contamination' }) {
               Never hide sender
             </NeverHideButton>
             {!isSpoil ? (
-              <Button size="sm" variant="danger" icon={<Trash2 />} onClick={() => void trash()} disabledReason={items.length ? null : 'Nothing to move'} title="Riddle forgets them; Gmail empties its Trash after 30 days. You confirm by typing the count.">
-                {count ? `Move ${count} selected to Gmail's Trash…` : "Move to Gmail's Trash (cursor)…"}
-              </Button>
+              <>
+                <Button size="sm" icon={<ShieldOff />} onClick={() => void notSpam()} disabledReason={busy ? 'Working' : inSpam(targets()).length ? null : "None of these is in Gmail's Spam"} title="Take it out of Gmail's Spam and send it back to Sift for a fresh decision; a correction">
+                  {name('Not spam')}
+                </Button>
+                <Button size="sm" variant="danger" icon={<Trash2 />} onClick={() => void trash()} disabledReason={items.length ? null : 'Nothing to move'} title="Riddle forgets them; Gmail empties its Trash after 30 days. You confirm by typing the count.">
+                  {count ? `Move ${count} selected to Gmail's Trash…` : "Move to Gmail's Trash (cursor)…"}
+                </Button>
+              </>
             ) : null}
             <ActionHelpButton group="review" digId={digId} />
           </>

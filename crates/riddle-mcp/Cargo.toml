@@ -12,6 +12,7 @@ riddle-store.workspace = true
 riddle-mesh.workspace = true
 riddle-actions.workspace = true
 riddle-app.workspace = true
+riddle-agent.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
@@ -20,3 +21,5 @@ chrono.workspace = true
 
 [dev-dependencies]
 riddle-mail.workspace = true
+riddle-settings.workspace = true
+riddle-jobs.workspace = true

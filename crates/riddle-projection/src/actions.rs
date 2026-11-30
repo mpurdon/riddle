@@ -266,6 +266,16 @@ impl Action for ArchiveMessages {
     fn meta(&self) -> ActionMeta {
         user_move_meta("archive_messages", "Archive messages (Filed)")
     }
+    fn confirmation_for(&self, _ctx: &ActionContext, args: &Value) -> ConfirmationPolicy {
+        riddle_actions::bulk_confirmation(args, self.meta().confirmation)
+    }
+    async fn preview(&self, _ctx: &ActionContext, args: &Value) -> Result<riddle_actions::Preview> {
+        let n = message_ids(args)?.len();
+        Ok(riddle_actions::Preview {
+            summary: format!("Archive {}", riddle_core::text::plural(n, "message")),
+            real_arguments: json!({ "digId": args.get("digId"), "count": n }),
+        })
+    }
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let (dig, store) = dig_and_store(ctx, &args)?;
         let ids = message_ids(&args)?;

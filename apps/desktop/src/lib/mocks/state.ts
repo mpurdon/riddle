@@ -98,6 +98,12 @@ export interface MockState {
   /** Shadow proposals the user has since decided on themselves; the backend keeps both rows. */
   shadowProposals: Map<string, Disposition>
   idempotent: Map<string, unknown>
+  /** Attachments "fetched" so far (`digId/messageId/attachmentId`): the second fetch answers `cached: true`. */
+  fetchedAttachments: Set<string>
+  /** What the shell doubles were asked to do, for the chip tests. */
+  attachmentOpens: string[]
+  quickLooks: string[]
+  attachmentSaves: { path: string; to: string }[]
   armed: boolean
   /** Model comparison: access the check found, outputs recorded, Director picks. */
   modelAccess: Record<string, ModelAccess>
@@ -105,6 +111,10 @@ export interface MockState {
   comparisonPicks: Record<string, string>
   /** The mail column's pins, as place strings in pin order. */
   pinnedPlaces: string[]
+  /** Files a browser tab or a test can attach, by path: the size and type Rust would read from disk. */
+  mockFiles: Record<string, { sizeBytes: number; mimeType: string }>
+  /** The timers behind scheduled sends, by draft id; `cancel_send` clears one. */
+  sendTimers: Map<string, ReturnType<typeof setTimeout>>
   /** The dev build's mailbox writes, and the projected changes waiting on them. */
   writes: ProviderWrites
   held: number
@@ -175,12 +185,21 @@ export function buildState(): MockState {
     importance: new Map(),
     shadowProposals: new Map(),
     idempotent: new Map(),
+    fetchedAttachments: new Set(),
+    attachmentOpens: [],
+    quickLooks: [],
+    attachmentSaves: [],
     armed: false,
     writes: 'hold',
     modelAccess: {},
     comparisonOutputs: [],
     comparisonPicks: {},
     pinnedPlaces: [],
+    mockFiles: {
+      '/tmp/riddle-mock/Documents/harbor-plan.pdf': { sizeBytes: 1_284_000, mimeType: 'application/pdf' },
+      '/tmp/riddle-mock/Pictures/site-photo.jpg': { sizeBytes: 3_120_000, mimeType: 'image/jpeg' },
+    },
+    sendTimers: new Map(),
     held: 0,
     seq: 1000,
   }

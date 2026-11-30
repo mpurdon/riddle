@@ -22,16 +22,20 @@ import type { PendingAction } from '@/bindings/PendingAction'
 import type { SimulationReport } from '@/bindings/SimulationReport'
 import type { UndoInfo } from '@/bindings/UndoInfo'
 import type { Draft } from '@/bindings/Draft'
+import type { DraftAttachment } from '@/bindings/DraftAttachment'
+import type { DraftAttachmentSource } from '@/bindings/DraftAttachmentSource'
 import type { Signal } from '@/bindings/Signal'
 import type { Stratum } from '@/bindings/Stratum'
 import type { Provenance } from '@/bindings/Provenance'
 import type { ActivityResult } from '@/bindings/ActivityResult'
 import { emitMock } from '../events'
-import { plural, u64 } from '../format'
+import { fmtBytes, plural, u64 } from '../format'
+import { ATTACHMENT_LIMIT_BYTES, fileHints, scheduledTitle } from '../outgoing'
 import { MeshSyntaxError, parseMeshText } from './dsl'
 import { buildMessage, buildTrace, DIG_WORK, ME, iso, NOW, type MessageSpec } from './fixtures'
 import type { Job } from '@/bindings/Job'
 import { nextId, type MockState } from './state'
+import { assembleDraft } from './compose'
 import { err, simulate, findTitleFor } from './queries'
 import type { Settings, SignalTestReport } from '../types'
 
@@ -80,7 +84,11 @@ export const ACTIONS: Record<string, Meta> = {
   create_draft: m('Create a draft'),
   update_draft: m('Update a draft'),
   delete_draft: m('Delete a draft', { reversible: true, confirmation: 'in_place_undo' }),
-  send_message: m('Send a message', { externalSideEffect: true, risk: 'high', confirmation: 'two_step', egress: true, minimumAutonomy: 'trusted' }),
+  // Files on the way out and sending later (DAILY_DRIVER_PLAN §6, §8): a send with the delay on is in_place_undo (`dynamicTier`) and reversible while the draft is scheduled.
+  add_draft_attachment: m('Attach a file to a draft', { reversible: true, confirmation: 'in_place_undo' }),
+  remove_draft_attachment: m('Remove an attachment from a draft', { reversible: true, confirmation: 'in_place_undo' }),
+  send_message: m('Send a message', { externalSideEffect: true, reversible: true, risk: 'high', confirmation: 'two_step', egress: true, minimumAutonomy: 'trusted' }),
+  cancel_send: m('Cancel a scheduled send; the draft reopens', { reversible: true, confirmation: 'in_place_undo' }),
   start_expedition: m('Start an Expedition', { risk: 'medium', confirmation: 'two_step' }),
   cancel_expedition: m('Cancel an Expedition'),
   add_never_hidden: m('Add to Never Hidden', { reversible: true, egress: true, confirmation: 'in_place_undo' }),
@@ -110,6 +118,13 @@ export const ACTIONS: Record<string, Meta> = {
   pin_place: m('Pin a label, Topic or mailbox to the top of the mail column', { reversible: true, minimumAutonomy: 'trusted' }),
   unpin_place: m('Unpin a place from the mail column', { reversible: true, minimumAutonomy: 'trusted' }),
   mark_place_read: m('Mark every unread message in a label, Topic or mailbox as read', { reversible: true, projected: true, confirmation: 'in_place_undo' }),
+  // The fast actions (DAILY_DRIVER_PLAN §3): silent on open, Undo from a key; over 200 messages they become two_step (`dynamicTier`).
+  mark_read: m('Mark messages as read', { reversible: true, projected: true, confirmation: 'none' }),
+  mark_unread: m('Mark messages as unread', { reversible: true, projected: true, confirmation: 'in_place_undo' }),
+  star_messages: m('Star or unstar messages', { reversible: true, projected: true, confirmation: 'in_place_undo' }),
+  move_to_trash: m("Move messages to Gmail's Trash", { reversible: true, projected: true, risk: 'medium', confirmation: 'in_place_undo' }),
+  report_spam: m('Mark messages as Contamination and report them as spam to Gmail', { reversible: true, projected: true, risk: 'medium', confirmation: 'in_place_undo' }),
+  not_spam: m("Take messages out of Gmail's Spam and back to Sift", { reversible: true, projected: true, confirmation: 'in_place_undo' }),
   set_mailbox_writes: m('Choose what this dev build may write to the mailbox: hold, ask or allow', { reversible: true, risk: 'high', confirmation: 'press_hold' }),
   send_held_changes: m('Write the mailbox changes waiting in the outbox now', { externalSideEffect: true, risk: 'medium', confirmation: 'approval', minimumAutonomy: 'trusted' }),
   discard_held_changes: m('Drop the mailbox changes waiting in the outbox; Riddle keeps its decisions', { risk: 'medium', confirmation: 'approval', minimumAutonomy: 'trusted' }),
@@ -186,7 +201,27 @@ export function dynamicTier(state: MockState, action: string, args: Args): Confi
   if (action === 'update_dig') {
     return 'none'
   }
+  // The user with the delay on, or a chosen time: the delay is the confirmation. Off, the dialog shows the real recipients.
+  if (action === 'send_message') return typeof args.sendAt === 'string' || state.settings.compose.undoSendSeconds > 0 ? 'in_place_undo' : 'two_step'
+  // A message verb over more than BULK_TWO_STEP rows asks first, with the count, whatever its own tier.
+  if (BULK_VERBS.has(action) && Array.isArray(args.messageIds) && args.messageIds.length > BULK_TWO_STEP) return 'two_step'
   return meta.confirmation
+}
+
+const BULK_TWO_STEP = 200
+const BULK_VERBS = new Set(['archive_messages', 'mark_read', 'mark_unread', 'star_messages', 'move_to_trash', 'report_spam', 'not_spam'])
+
+/** Add and remove Gmail labels on the named messages, as the backend's `set_labels` helper does; returns the ids it found. */
+function setLabels(state: MockState, ids: string[], change: { add?: string[]; remove?: string[] }): string[] {
+  const hit: string[] = []
+  for (const id of ids) {
+    const msg = state.messages.find((x) => x.id === id)
+    if (!msg) continue
+    hit.push(id)
+    const kept = msg.labels.filter((l) => !(change.remove ?? []).includes(l))
+    msg.labels = [...new Set([...kept, ...(change.add ?? [])])]
+  }
+  return hit
 }
 
 function latestMesh(state: MockState, meshId: string): Mesh | null {
@@ -214,7 +249,7 @@ function preview(state: MockState, action: string, args: Args): Preview {
       if (!draft) throw err('not_found', 'draft not found')
       return {
         summary: `Send "${draft.subject || '(no subject)'}" to ${draft.to.map((a) => a.email).join(', ') || 'nobody'}`,
-        realArguments: { to: draft.to, cc: draft.cc, bcc: draft.bcc, subject: draft.subject, digId: draft.digId, from: ME[draft.digId]?.email ?? null, bodyPreview: draft.bodyText.slice(0, 200) },
+        realArguments: { digId: draft.digId, draftId: draft.id, from: draft.from?.email ?? ME[draft.digId]?.email ?? null, to: draft.to, cc: draft.cc, bcc: draft.bcc, subject: draft.subject, replyTo: draft.inReplyTo, bodyPreview: draft.bodyText.slice(0, 200), sendAt: typeof args.sendAt === 'string' ? args.sendAt : null, attachmentCount: draft.attachments.length },
       }
     }
     case 'permanent_delete': {
@@ -266,6 +301,14 @@ function preview(state: MockState, action: string, args: Args): Preview {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * The tier the running invocation was confirmed through, read by
+ * `send_message`: a send confirmed in the dialog (TwoStep, or the
+ * Director's Approval) goes at once, while the in-place tier is the
+ * undo-send delay and schedules it, as `confirmation_for` decides in Rust.
+ */
+let confirmedTier: ConfirmationPolicy | null = null
+
 export async function invokeAction(state: MockState, raw: Args): Promise<ActionOutcome> {
   const inv = raw.invocation as ActionInvocation | undefined
   if (!inv || typeof inv.action !== 'string') throw err('invalid', 'invalid arguments: invocation')
@@ -278,12 +321,14 @@ export async function invokeAction(state: MockState, raw: Args): Promise<ActionO
   }
 
   let confirmed = false
+  confirmedTier = null
   if (inv.pendingId) {
     const p = state.pending.get(inv.pendingId)
     if (!p) throw err('invalid', 'that confirmation has expired; try again')
     if (p.action !== inv.action) throw err('invalid', 'confirmation does not match the action')
     state.pending.delete(inv.pendingId)
     confirmed = true
+    confirmedTier = p.confirmation
   } else {
     confirmed = !!inv.confirmed && inv.principal.kind === 'user'
   }
@@ -513,6 +558,67 @@ function execute(state: MockState, action: string, args: Args): Exec {
         undo: { state: 'undoable', restore: { kind: 'labels_add', digId, messageIds: ids, labels: ['INBOX'] }, label: 'Move back to the inbox' },
         digId,
       }
+    }
+    case 'mark_read':
+    case 'mark_unread': {
+      const digId = str(args, 'digId')
+      const ids = strList(args, 'messageIds')
+      const read = action === 'mark_read'
+      const hit = setLabels(state, ids, read ? { remove: ['UNREAD'] } : { add: ['UNREAD'] })
+      emitMock({ type: 'messages_changed', dig_id: digId, count: u64(hit.length) })
+      return {
+        result: { marked: hit.length },
+        summary: `You marked ${hit.length === 1 ? `"${messageTitle(state, hit[0])}"` : plural(hit.length, 'message')} ${read ? 'read' : 'unread'}`,
+        affected: hit.map((id) => ({ kind: 'message', id })),
+        undo: { state: 'undoable', restore: { kind: read ? 'labels_add' : 'labels_remove', digId, messageIds: hit, labels: ['UNREAD'] }, label: read ? 'Mark unread again' : 'Mark read again' },
+        digId,
+      }
+    }
+    case 'star_messages': {
+      const digId = str(args, 'digId')
+      const ids = strList(args, 'messageIds')
+      const starred = args.starred !== false
+      const hit = setLabels(state, ids, starred ? { add: ['STARRED'] } : { remove: ['STARRED'] })
+      emitMock({ type: 'messages_changed', dig_id: digId, count: u64(hit.length) })
+      return {
+        result: starred ? { starred: hit.length } : { unstarred: hit.length },
+        summary: `You ${starred ? 'starred' : 'unstarred'} ${hit.length === 1 ? `"${messageTitle(state, hit[0])}"` : plural(hit.length, 'message')}`,
+        affected: hit.map((id) => ({ kind: 'message', id })),
+        undo: { state: 'undoable', restore: { kind: starred ? 'labels_remove' : 'labels_add', digId, messageIds: hit, labels: ['STARRED'] }, label: starred ? 'Unstar' : 'Star again' },
+        digId,
+      }
+    }
+    case 'move_to_trash': {
+      const digId = str(args, 'digId')
+      const ids = strList(args, 'messageIds')
+      const hit = setLabels(state, ids, { add: ['TRASH'], remove: ['INBOX'] })
+      emitMock({ type: 'messages_changed', dig_id: digId, count: u64(hit.length) })
+      emitMock({ type: 'summary_changed' })
+      return {
+        result: { trashed: hit.length },
+        summary: `You moved ${hit.length === 1 ? `"${messageTitle(state, hit[0])}"` : plural(hit.length, 'message')} to Gmail's Trash`,
+        affected: hit.map((id) => ({ kind: 'message', id })),
+        undo: { state: 'undoable', restore: { kind: 'untrash', digId, messageIds: hit }, label: 'Put it back in the inbox' },
+        digId,
+      }
+    }
+    case 'report_spam': {
+      const ex = bulkMove(state, args, { kind: 'contamination' }, 'reported')
+      const ids = strList(args, 'messageIds')
+      const hit = setLabels(state, ids, { add: ['SPAM'], remove: ['INBOX'] })
+      ex.result = { reported: hit.length }
+      ex.summary = ex.summary.replace(' to Contamination', ' as spam')
+      ex.why = 'Recorded as a correction, and reported to Gmail so it learns too.'
+      return ex
+    }
+    case 'not_spam': {
+      const ex = bulkMove(state, args, { kind: 'unresolved' }, 'restored')
+      const ids = strList(args, 'messageIds')
+      const hit = setLabels(state, ids, { remove: ['SPAM'], add: ['INBOX'] })
+      ex.result = { restored: hit.length }
+      ex.summary = ex.summary.replace(' to Unresolved', " from Gmail's Spam for a decision")
+      ex.why = 'Recorded as a correction: not spam.'
+      return ex
     }
     case 'move_to_spoil':
       return bulkMove(state, args, { kind: 'spoil' }, 'moved')
@@ -864,17 +970,17 @@ function execute(state: MockState, action: string, args: Args): Exec {
       return { result: st, summary: `You created Stratum: ${name}`, affected: [{ kind: 'stratum', id: st.id }], undo: { state: 'undoable', restore: { kind: 'stratum_deleted', stratumId: st.id }, label: 'Delete it' } }
     }
     case 'create_draft': {
+      // As Rust: the client sends its own words; the signature, the attribution and the quote are assembled here.
       const digId = str(args, 'digId')
-      const d = args.draft as Partial<Draft>
-      const draft: Draft = { id: nextId(state, 'draft'), digId, providerId: null, threadId: d.threadId ?? null, inReplyTo: d.inReplyTo ?? null, to: d.to ?? [], cc: d.cc ?? [], bcc: d.bcc ?? [], subject: d.subject ?? '', bodyText: d.bodyText ?? '', updatedAt: now }
+      const draft = assembleDraft(state, digId, (args.draft ?? {}) as Partial<Draft>, null)
       state.drafts.push(draft)
       return { result: draft, summary: 'Draft created', silent: true }
     }
     case 'update_draft': {
-      const d = args.draft as Draft
+      const d = args.draft as Partial<Draft>
       const idx = state.drafts.findIndex((x) => x.id === d.id)
       if (idx < 0) throw err('not_found', 'draft not found')
-      state.drafts[idx] = { ...state.drafts[idx], ...d, updatedAt: now }
+      state.drafts[idx] = assembleDraft(state, str(args, 'digId') || state.drafts[idx].digId, d, state.drafts[idx])
       return { result: state.drafts[idx], summary: 'Draft saved', silent: true }
     }
     case 'delete_draft': {
@@ -888,46 +994,44 @@ function execute(state: MockState, action: string, args: Args): Exec {
       const digId = str(args, 'digId')
       const draft = state.drafts.find((x) => x.id === args.draftId)
       if (!draft) throw err('not_found', 'draft not found')
-      state.drafts = state.drafts.filter((x) => x.id !== draft.id)
-      const spec: MessageSpec = {
-        id: nextId(state, 'm_sent'),
-        dig: digId,
-        thread: draft.threadId ?? undefined,
-        from: ME[digId],
-        to: draft.to,
-        cc: draft.cc,
-        subject: draft.subject,
-        text: draft.bodyText,
-        hoursAgo: 0,
-        labels: ['SENT'],
-        sent: true,
-        disposition: { kind: 'filed' },
-        strata: [],
-        facts: { isSent: true },
-        signals: { commitment_made: /\bwill\b|\bby (monday|tuesday|wednesday|thursday|friday|tomorrow)\b/i.test(draft.bodyText) ? 0.8 : 0.1 },
-        mechanism: 'deterministic',
-        reason: 'Sent mail. Thread State updated.',
-      }
-      const msg = buildMessage(spec)
-      state.messages.unshift(msg)
-      state.specs.set(msg.id, spec)
-      state.classifications.set(msg.id, { disposition: spec.disposition, strata: [], findId: null, handledByUserAt: now, shadow: false })
-      const tr = buildTrace(spec, msg, state.signals, state.meshes)
-      if (tr) state.traces.set(tr.id, tr)
-      // A reply resolves the Find whose thread this is (README "Finds").
-      if (draft.threadId) {
-        for (const f of state.finds) {
-          if (f.status === 'open' && f.sources.some((s) => s.threadId === draft.threadId)) {
-            f.status = 'resolved'
-            f.resolvedAt = now
-            f.resolvedBy = 'thread_state'
-            emitMock({ type: 'find_changed', find_id: f.id })
-          }
-        }
-      }
-      emitMock({ type: 'messages_changed', dig_id: digId, count: u64(1) })
-      emitMock({ type: 'summary_changed' })
-      return { result: { messageId: msg.id }, summary: `You sent "${draft.subject || '(no subject)'}" to ${draft.to.map((a) => a.name || a.email).join(', ')}`, affected: [{ kind: 'message', id: msg.id }], undo: { state: 'not_undoable', reason: 'sent mail cannot be unsent' }, digId }
+      if (draft.sendAt) throw err('invalid', 'this draft is already scheduled; cancel the send to change it')
+      const delay = state.settings.compose.undoSendSeconds
+      // Confirmed in a dialog: the dialog was the confirmation and the mail goes now. In place: the delay is the confirmation.
+      const viaDialog = confirmedTier === 'two_step' || confirmedTier === 'approval'
+      const sendAt = typeof args.sendAt === 'string' ? args.sendAt : delay > 0 && !viaDialog ? new Date(Date.now() + delay * 1000).toISOString() : null
+      if (!sendAt) return deliver(state, draft, digId)
+      if (Number.isNaN(new Date(sendAt).getTime())) throw err('invalid', 'sendAt must be an RFC 3339 time')
+      return schedule(state, draft, digId, sendAt)
+    }
+    case 'cancel_send': {
+      const digId = str(args, 'digId')
+      const draft = state.drafts.find((x) => x.id === args.draftId && x.digId === digId)
+      if (!draft) throw err('not_found', 'draft not found')
+      if (!draft.sendAt) throw err('invalid', 'this draft is not scheduled')
+      const sendAt = draft.sendAt
+      unschedule(state, draft)
+      return { result: { draftId: draft.id }, summary: 'Cancelled the send; the draft is open again', affected: [{ kind: 'draft', id: draft.id }], undo: { state: 'undoable', restore: { kind: 'send_reschedule', draftId: draft.id, digId, sendAt }, label: 'Schedule it again' }, digId }
+    }
+    case 'add_draft_attachment': {
+      const digId = str(args, 'digId')
+      const draft = state.drafts.find((x) => x.id === args.draftId && x.digId === digId)
+      if (!draft) throw err('not_found', 'draft not found')
+      if (draft.sendAt) throw err('invalid', 'this draft is scheduled; cancel the send to change it')
+      const attachment = attachmentFrom(state, draft, args)
+      draft.attachments = [...draft.attachments, attachment]
+      draft.updatedAt = now
+      return { result: { draft, attachment }, summary: `Attached ${attachment.filename} (${fmtBytes(attachment.sizeBytes)})`, affected: [{ kind: 'draft', id: draft.id }], undo: { state: 'undoable', restore: { kind: 'attachment_remove', draftId: draft.id, digId, attachmentId: attachment.id }, label: 'Remove it' }, digId }
+    }
+    case 'remove_draft_attachment': {
+      const digId = str(args, 'digId')
+      const draft = state.drafts.find((x) => x.id === args.draftId && x.digId === digId)
+      if (!draft) throw err('not_found', 'draft not found')
+      if (draft.sendAt) throw err('invalid', 'this draft is scheduled; cancel the send to change it')
+      const attachment = draft.attachments.find((a) => a.id === args.attachmentId)
+      if (!attachment) throw err('not_found', 'attachment not found')
+      draft.attachments = draft.attachments.filter((a) => a.id !== attachment.id)
+      draft.updatedAt = now
+      return { result: { draft }, summary: `Removed ${attachment.filename}`, affected: [{ kind: 'draft', id: draft.id }], undo: { state: 'undoable', restore: { kind: 'attachment_restore', draftId: draft.id, digId, attachment }, label: 'Attach it again' }, digId }
     }
     case 'start_expedition': {
       const goal = str(args, 'goal')
@@ -1129,7 +1233,7 @@ function execute(state: MockState, action: string, args: Args): Exec {
       const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '.')}@gmail.example`
       setTimeout(() => {
         const at = new Date().toISOString()
-        state.digs.push({ id, name, email, provider: 'gmail' as const, group: null, privacy: (args.privacy as typeof state.settings.privacyDefault) ?? state.settings.privacyDefault, projection: (args.projection as typeof state.settings.projectionDefault) ?? state.settings.projectionDefault, status: { state: 'catching_up' as const, remaining: u64(0), total: u64(0) }, shadowStartedAt: null, disabled: false, createdAt: at })
+        state.digs.push({ id, name, email, provider: 'gmail' as const, group: null, privacy: (args.privacy as typeof state.settings.privacyDefault) ?? state.settings.privacyDefault, projection: (args.projection as typeof state.settings.projectionDefault) ?? state.settings.projectionDefault, status: { state: 'catching_up' as const, remaining: u64(0), total: u64(0) }, shadowStartedAt: null, disabled: false, createdAt: at, aliases: [] })
         ME[id] = { email, name }
         signedIn(id, `${email} is syncing now.`)
       }, 2500)
@@ -1139,7 +1243,7 @@ function execute(state: MockState, action: string, args: Args): Exec {
       const name = str(args, 'name')
       const email = str(args, 'email')
       const id = nextId(state, 'dig')
-      const dig = { id, name, email, provider: 'fixture' as const, group: null, privacy: (args.privacy as typeof state.settings.privacyDefault) ?? state.settings.privacyDefault, projection: (args.projection as typeof state.settings.projectionDefault) ?? state.settings.projectionDefault, status: { state: 'catching_up' as const, remaining: u64(Number(args.count ?? 120)), total: u64(Number(args.count ?? 120)) }, shadowStartedAt: now, disabled: false, createdAt: now }
+      const dig = { id, name, email, provider: 'fixture' as const, group: null, privacy: (args.privacy as typeof state.settings.privacyDefault) ?? state.settings.privacyDefault, projection: (args.projection as typeof state.settings.projectionDefault) ?? state.settings.projectionDefault, status: { state: 'catching_up' as const, remaining: u64(Number(args.count ?? 120)), total: u64(Number(args.count ?? 120)) }, shadowStartedAt: now, disabled: false, createdAt: now, aliases: [] }
       state.digs.push(dig)
       ME[id] = { email, name }
       const job = { id: `job_initial_${id}`, kind: 'initial_sync' as const, priority: 'catch_up' as const, status: { state: 'running' as const }, digId: id, label: `Initial sync: ${name}`, progress: { done: u64(0), total: u64(Number(args.count ?? 120)), unit: 'messages', step: 'Fetching headers', etaSeconds: u64(40) }, checkpoint: null, cancellable: true, attempts: 1, createdAt: now, startedAt: now, finishedAt: null, updatedAt: now }
@@ -1390,6 +1494,42 @@ function undoActivity(state: MockState, activityId: string): Exec {
       affected.push({ kind: 'mesh', id: String(restore.meshId) })
       break
     }
+    case 'send_cancel': {
+      // Undo of a scheduled send: cancel it while it waits; once the job sent, the time it went is the answer.
+      const draft = state.drafts.find((x) => x.id === restore.draftId)
+      if (!draft || !draft.sendAt) {
+        const sent = state.activity.find((a) => a.action === 'send_message' && a.createdAt > target.createdAt && (a.inputs as { draftId?: string } | null)?.draftId === restore.draftId)
+        throw err('invalid', `already sent at ${new Date(sent?.createdAt ?? Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)
+      }
+      unschedule(state, draft)
+      affected.push({ kind: 'draft', id: draft.id })
+      detail = 'The draft is open again.'
+      break
+    }
+    case 'send_reschedule': {
+      const draft = state.drafts.find((x) => x.id === restore.draftId)
+      if (!draft) throw err('not_found', 'the draft is gone')
+      const sendAt = String(restore.sendAt)
+      if (new Date(sendAt).getTime() < Date.now()) throw err('invalid', 'the send time has passed; send it again')
+      schedule(state, draft, String(restore.digId), sendAt)
+      affected.push({ kind: 'draft', id: draft.id })
+      break
+    }
+    case 'attachment_remove': {
+      const draft = state.drafts.find((x) => x.id === restore.draftId)
+      if (!draft) throw err('not_found', 'the draft is gone')
+      draft.attachments = draft.attachments.filter((a) => a.id !== restore.attachmentId)
+      affected.push({ kind: 'draft', id: draft.id })
+      break
+    }
+    case 'attachment_restore': {
+      const draft = state.drafts.find((x) => x.id === restore.draftId)
+      if (!draft) throw err('not_found', 'the draft is gone')
+      const a = restore.attachment as DraftAttachment
+      if (!draft.attachments.some((x) => x.id === a.id)) draft.attachments = [...draft.attachments, a]
+      affected.push({ kind: 'draft', id: draft.id })
+      break
+    }
     case 'strata_remove': {
       const ids = restore.messageIds as string[]
       const strata = restore.strata as string[]
@@ -1402,6 +1542,12 @@ function undoActivity(state: MockState, activityId: string): Exec {
         const st = state.strata.find((s) => s.name === name)
         if (st) st.messageCount = u64(Math.max(0, Number(st.messageCount) - ids.length))
       }
+      emitMock({ type: 'messages_changed', dig_id: String(restore.digId), count: u64(ids.length) })
+      break
+    }
+    case 'untrash': {
+      const ids = restore.messageIds as string[]
+      for (const id of setLabels(state, ids, { remove: ['TRASH'], add: ['INBOX'] })) affected.push({ kind: 'message', id })
       emitMock({ type: 'messages_changed', dig_id: String(restore.digId), count: u64(ids.length) })
       break
     }
@@ -1470,6 +1616,10 @@ function undoActivity(state: MockState, activityId: string): Exec {
     }
     case 'draft_restore':
       state.drafts.push(restore.draft as Draft)
+      break
+    case 'draft_delete':
+      state.drafts = state.drafts.filter((d) => d.id !== String(restore.draftId))
+      affected.push({ kind: 'draft', id: String(restore.draftId) })
       break
     case 'importance': {
       const id = String(restore.messageId)
@@ -1633,6 +1783,180 @@ function injectFixture(state: MockState, args: Args): Exec {
     }, at)
   }
   return { result: { messageId: msg.id, digId, traceId: `tr_${msg.id}` }, summary: `You injected a fixture message into ${state.digs.find((d) => d.id === digId)?.name ?? digId}`, affected: [{ kind: 'message', id: msg.id }], undo: { state: 'not_undoable', reason: 'fixture messages are removed on the next resync' }, digId }
+}
+
+/**
+ * The send itself: the draft becomes a sent message, a reply resolves the
+ * thread's Find. Run at once with the delay off, or by the scheduled job's
+ * timer when the delay or the chosen time has passed.
+ */
+function deliver(state: MockState, draft: Draft, digId: string): Exec {
+  const now = iso(new Date())
+  state.drafts = state.drafts.filter((x) => x.id !== draft.id)
+  const spec: MessageSpec = {
+    id: nextId(state, 'm_sent'),
+    dig: digId,
+    thread: draft.threadId ?? undefined,
+    from: draft.from ?? ME[digId],
+    to: draft.to,
+    cc: draft.cc,
+    subject: draft.subject,
+    text: draft.bodyText,
+    hoursAgo: 0,
+    labels: ['SENT'],
+    sent: true,
+    disposition: { kind: 'filed' },
+    strata: [],
+    facts: { isSent: true },
+    signals: { commitment_made: /\bwill\b|\bby (monday|tuesday|wednesday|thursday|friday|tomorrow)\b/i.test(draft.bodyText) ? 0.8 : 0.1 },
+    mechanism: 'deterministic',
+    reason: 'Sent mail. Thread State updated.',
+  }
+  const msg = buildMessage(spec)
+  state.messages.unshift(msg)
+  state.specs.set(msg.id, spec)
+  state.classifications.set(msg.id, { disposition: spec.disposition, strata: [], findId: null, handledByUserAt: now, shadow: false })
+  const tr = buildTrace(spec, msg, state.signals, state.meshes)
+  if (tr) state.traces.set(tr.id, tr)
+  // A reply resolves the Find whose thread this is (README "Finds").
+  if (draft.threadId) {
+    for (const f of state.finds) {
+      if (f.status === 'open' && f.sources.some((s) => s.threadId === draft.threadId)) {
+        f.status = 'resolved'
+        f.resolvedAt = now
+        f.resolvedBy = 'thread_state'
+        emitMock({ type: 'find_changed', find_id: f.id })
+      }
+    }
+  }
+  emitMock({ type: 'messages_changed', dig_id: digId, count: u64(1) })
+  emitMock({ type: 'summary_changed' })
+  return { result: { messageId: msg.id }, summary: `You sent "${draft.subject || '(no subject)'}" to ${draft.to.map((a) => a.name || a.email).join(', ')}`, affected: [{ kind: 'message', id: msg.id }], undo: { state: 'not_undoable', reason: 'sent mail cannot be unsent' }, digId }
+}
+
+// ---------------------------------------------------------------------------
+// Files on the way out and scheduled sends
+
+/** A deterministic size for a path the mock file table does not know, so a dropped file in a browser tab still has one. */
+function fakeSize(path: string): number {
+  let h = 0
+  for (const ch of path) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+  return ((h % 900) + 10) * 1024
+}
+
+/** The attachment `add_draft_attachment` stores: local bytes from the mock file table, a forwarded one from the original message. Over the limit is refused as Rust refuses it. */
+function attachmentFrom(state: MockState, draft: Draft, args: Args): DraftAttachment {
+  const source = args.source as DraftAttachmentSource | undefined
+  if (!source || (source.kind !== 'local' && source.kind !== 'forwarded')) throw err('invalid', 'invalid arguments: source')
+  let filename: string
+  let mimeType: string
+  let sizeBytes: number
+  if (source.kind === 'local') {
+    const hints = fileHints(source.path)
+    const known = state.mockFiles[source.path]
+    filename = typeof args.filename === 'string' && args.filename ? args.filename : hints.filename
+    mimeType = typeof args.mimeType === 'string' && args.mimeType ? args.mimeType : (known?.mimeType ?? hints.mimeType)
+    sizeBytes = known?.sizeBytes ?? fakeSize(source.path)
+  } else {
+    const original = state.messages.find((x) => x.id === source.messageId)
+    const a = original?.attachments.find((x) => x.providerId === source.attachmentId)
+    if (!original || !a) throw err('not_found', 'the original attachment is not in the store')
+    filename = typeof args.filename === 'string' && args.filename ? args.filename : a.filename
+    mimeType = typeof args.mimeType === 'string' && args.mimeType ? args.mimeType : a.mimeType
+    sizeBytes = Number(a.sizeBytes)
+  }
+  const total = draft.attachments.reduce((n, a) => n + Number(a.sizeBytes), 0) + sizeBytes
+  if (total > ATTACHMENT_LIMIT_BYTES) throw err('invalid', `Attachments total ${fmtBytes(total)}; Gmail's limit is 25 MB`)
+  const id = nextId(state, 'att')
+  return { id, filename, mimeType, sizeBytes, inlineCid: args.inline ? `${id}@riddle` : null, source }
+}
+
+/** Mark the draft scheduled, queue the job and start its timer; the summary is what the toast says. */
+function schedule(state: MockState, draft: Draft, digId: string, sendAt: string): Exec {
+  draft.sendAt = sendAt
+  draft.sending = true
+  draft.updatedAt = iso(new Date())
+  const job: Job = {
+    id: nextId(state, 'job_send'),
+    kind: 'send_scheduled',
+    priority: 'interactive',
+    status: { state: 'queued' },
+    digId,
+    label: `Send "${draft.subject || '(no subject)'}"`,
+    progress: { done: u64(0), total: u64(1), unit: 'messages', step: 'Waiting for the send time', etaSeconds: u64(Math.max(0, Math.round((new Date(sendAt).getTime() - Date.now()) / 1000))) },
+    checkpoint: { draftId: draft.id },
+    cancellable: true,
+    attempts: 0,
+    dueAt: sendAt,
+    createdAt: iso(new Date()),
+    startedAt: null,
+    finishedAt: null,
+    updatedAt: iso(new Date()),
+  }
+  state.jobs.push(job)
+  emitMock({ type: 'job_changed', job })
+  armSend(state, draft.id, job.id)
+  return { result: { scheduled: true, sendAt, draftId: draft.id, jobId: job.id }, summary: scheduledTitle(sendAt), affected: [{ kind: 'draft', id: draft.id }], undo: { state: 'undoable', restore: { kind: 'send_cancel', draftId: draft.id, digId }, label: 'Cancel the send' }, digId }
+}
+
+/** The job's timer: when the time comes the draft goes, with its own Activity row, as the Rust job records one. */
+function armSend(state: MockState, draftId: string, jobId: string): void {
+  const draft = state.drafts.find((d) => d.id === draftId)
+  if (!draft?.sendAt) return
+  const existing = state.sendTimers.get(draftId)
+  if (existing) clearTimeout(existing)
+  const wait = Math.max(0, new Date(draft.sendAt).getTime() - Date.now())
+  const timer = setTimeout(() => {
+    state.sendTimers.delete(draftId)
+    const d = state.drafts.find((x) => x.id === draftId)
+    const job = state.jobs.find((j) => j.id === jobId)
+    if (!d?.sendAt) return
+    const exec = deliver(state, d, d.digId)
+    const activity: Activity = {
+      id: nextId(state, 'act'),
+      actor: 'user',
+      action: 'send_message',
+      summary: exec.summary,
+      why: null,
+      inputs: { digId: d.digId, draftId },
+      affected: exec.affected ?? [],
+      result: { status: 'ok' },
+      provenance: null,
+      undo: exec.undo ?? { state: 'not_undoable', reason: 'sent mail cannot be unsent' },
+      digId: d.digId,
+      traceId: null,
+      undoes: null,
+      createdAt: iso(new Date()),
+    }
+    state.activity.unshift(activity)
+    emitMock({ type: 'activity_appended', activity })
+    if (job) {
+      job.status = { state: 'completed' }
+      job.progress = { ...job.progress, done: u64(1), step: 'Sent' }
+      job.finishedAt = iso(new Date())
+      job.updatedAt = job.finishedAt
+      emitMock({ type: 'job_changed', job })
+    }
+  }, wait)
+  state.sendTimers.set(draftId, timer)
+}
+
+/** Clear the schedule: the timer, the draft's marks, the job. */
+function unschedule(state: MockState, draft: Draft): void {
+  const timer = state.sendTimers.get(draft.id)
+  if (timer) clearTimeout(timer)
+  state.sendTimers.delete(draft.id)
+  draft.sendAt = null
+  draft.sending = false
+  draft.updatedAt = iso(new Date())
+  for (const job of state.jobs) {
+    if (job.kind === 'send_scheduled' && (job.checkpoint as { draftId?: string } | null)?.draftId === draft.id && job.status.state === 'queued') {
+      job.status = { state: 'cancelled' }
+      job.finishedAt = iso(new Date())
+      job.updatedAt = job.finishedAt
+      emitMock({ type: 'job_changed', job })
+    }
+  }
 }
 
 function scheduleExpedition(state: MockState, id: string) {

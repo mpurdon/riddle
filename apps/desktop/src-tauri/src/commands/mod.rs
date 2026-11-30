@@ -2,6 +2,7 @@
 //! thin adapter returning `Result<T, RiddleError>`.
 
 pub mod actions;
+pub mod attachments;
 pub mod dev;
 pub mod more;
 pub mod reads;
@@ -73,5 +74,13 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         more::list_packs,
         more::rule_check,
         more::rule_samples,
+        attachments::fetch_attachment,
+        attachments::inline_images,
+        attachments::open_attachment,
+        attachments::reveal_attachment,
+        attachments::quick_look,
+        attachments::save_attachment,
+        attachments::save_attachments,
+        attachments::attachment_preview,
     ]
 }

@@ -736,16 +736,32 @@ impl<'a> Generator<'a> {
             .clone()
             .unwrap_or_else(|| format!("Invoice #{number} from {name}"));
         m.labels = vec!["INBOX".into(), "UNREAD".into(), "CATEGORY_UPDATES".into()];
-        m.attachments = vec![AttachmentMeta {
-            filename: format!("invoice-{number}.pdf"),
-            mime_type: "application/pdf".into(),
-            size_bytes: 48_211,
-            provider_id: Some(format!("att-{}", m.provider_id)),
-            content_id: None,
-        }];
+        // The invoice carries a logo as an inline part, the way a signature
+        // does, so the message page has a `cid:` image to render.
+        m.attachments = vec![
+            AttachmentMeta {
+                filename: format!("invoice-{number}.pdf"),
+                mime_type: "application/pdf".into(),
+                size_bytes: 48_211,
+                provider_id: Some(format!("att-{}", m.provider_id)),
+                content_id: None,
+            },
+            AttachmentMeta {
+                filename: "logo.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: 68,
+                provider_id: Some(format!("att-{}-logo", m.provider_id)),
+                content_id: Some(format!("logo-{}@fixture", m.provider_id)),
+            },
+        ];
         let due = (date + Duration::days(30)).format("%B %-d, %Y");
         let text = o.body.clone().unwrap_or_else(|| format!("Hi {},\n\nPlease find attached invoice #{number} for services in {}. Amount due: {amount}. Payment is due by {due}.\n\nPay online: https://{}/pay/{number}\n\nThanks,\n{name} Accounts", self.persona.me.name.clone().unwrap_or_default(), (date - Duration::days(20)).format("%B"), m.from.domain()));
-        Self::finish(&mut m, &text, None);
+        let html = format!(
+            "<p><img src=\"cid:logo-{}@fixture\" alt=\"{name}\" width=\"1\" height=\"1\"></p><p>{}</p>",
+            m.provider_id,
+            text.replace('\n', "<br>")
+        );
+        Self::finish(&mut m, &text, Some(html));
         m
     }
 

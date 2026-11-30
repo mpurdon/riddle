@@ -17,7 +17,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use generate::{Generator, Overrides, Persona, Rng, Template};
 use parking_lot::Mutex;
-use riddle_core::{Address, DigId, Message, MessageId, ProviderKind, ProviderLabel, ThreadId};
+use riddle_core::{
+    Address, AttachmentMeta, DigId, Message, MessageId, ProviderKind, ProviderLabel, ThreadId,
+};
 use riddle_errors::{Result, RiddleError};
 use riddle_observability::{rinfo, Category};
 use std::collections::{BTreeMap, HashMap};
@@ -80,6 +82,33 @@ pub struct FixtureProvider {
     persona: Persona,
     now: DateTime<Utc>,
     state: Mutex<State>,
+}
+
+/// A one-pixel transparent PNG, the smallest image a webview will show.
+pub const ONE_PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x02, 0x00,
+    0x00, 0x05, 0x00, 0x01, 0xE2, 0x26, 0x05, 0x9B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+    0xAE, 0x42, 0x60, 0x82,
+];
+
+/// What the fixture serves for an attachment (see `get_attachment`).
+pub fn fixture_attachment_bytes(a: &AttachmentMeta, subject: &str) -> Vec<u8> {
+    match a.mime_type.as_str() {
+        "application/pdf" => format!(
+            "%PDF-1.4\n% fixture: {}\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n",
+            a.filename
+        )
+        .into_bytes(),
+        "text/calendar" => format!(
+            "BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VEVENT\nSUMMARY:{subject}\nEND:VEVENT\nEND:VCALENDAR\n"
+        )
+        .into_bytes(),
+        t if t.starts_with("image/") => ONE_PIXEL_PNG.to_vec(),
+        "text/html" => format!("<p>{}</p>", a.filename).into_bytes(),
+        _ => a.filename.clone().into_bytes(),
+    }
 }
 
 /// A message with nothing in it, for tests that need one.
@@ -575,7 +604,21 @@ impl MailProvider for FixtureProvider {
         m.body_text = Some(message.body_text.clone());
         m.body_html = message.body_html.clone();
         m.snippet = message.body_text.chars().take(120).collect();
-        m.size_bytes = (message.body_text.len() + 600) as u64;
+        // The files as the recipient's mailbox would list them, so a test
+        // can check what went out by name, type and size.
+        m.attachments = message
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(i, a)| AttachmentMeta {
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                size_bytes: a.bytes.len() as u64,
+                provider_id: Some(format!("{}-att{i}", m.provider_id)),
+                content_id: a.inline_cid.clone(),
+            })
+            .collect();
+        m.size_bytes = (message.body_text.len() + 600) as u64 + message.attachment_bytes();
         let sent = SentMessage {
             provider_id: m.provider_id.clone(),
             thread_provider_id: m.thread_id.provider_id().to_string(),
@@ -593,6 +636,29 @@ impl MailProvider for FixtureProvider {
     async fn trash(&self, ids: &[String]) -> Result<()> {
         self.modify_labels(ids, &["TRASH".into()], &["INBOX".into()])
             .await
+    }
+
+    /// Bytes made from the part's metadata, so a test can open, cache and
+    /// compare them without a file in the tree: a PDF header and the
+    /// filename for a PDF, the invite text for a calendar part, a one-pixel
+    /// PNG for an image, the name otherwise.
+    async fn get_attachment(
+        &self,
+        message_provider_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>> {
+        self.count("get_attachment");
+        let s = self.state.lock();
+        let m = s
+            .messages
+            .get(message_provider_id)
+            .ok_or_else(|| RiddleError::not_found(format!("no message {message_provider_id}")))?;
+        let a = m
+            .attachments
+            .iter()
+            .find(|a| a.provider_id.as_deref() == Some(attachment_id))
+            .ok_or_else(|| RiddleError::not_found(format!("no attachment {attachment_id}")))?;
+        Ok(fixture_attachment_bytes(a, &m.subject))
     }
 
     async fn search(&self, query: &str, max: u32) -> Result<Vec<MessageRef>> {

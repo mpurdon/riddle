@@ -44,11 +44,28 @@ pub const METADATA_HEADERS: &[&str] = &[
 /// How often one request waits out `rateLimitExceeded` before failing.
 const MAX_THROTTLE_RETRIES: u32 = 3;
 
+/// A send whose attachments weigh more than this goes through the
+/// resumable upload (`DAILY_DRIVER_PLAN` §6): one request per chunk, with
+/// progress for the toast, instead of one base64 JSON body.
+pub const RESUMABLE_ABOVE: u64 = 5 * 1024 * 1024;
+/// Upload chunk size; Google asks for a multiple of 256 KiB.
+pub const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
+
 pub struct GmailClient {
     http: reqwest::Client,
     tokens: Arc<TokenManager>,
     limiter: QuotaLimiter,
     base: String,
+    /// The media endpoint beside `base` (`/upload/gmail/v1/users/me`).
+    upload_base: String,
+}
+
+fn upload_base_of(base: &str) -> String {
+    if base.contains("/gmail/v1/") {
+        base.replacen("/gmail/v1/", "/upload/gmail/v1/", 1)
+    } else {
+        format!("{}/upload", base.trim_end_matches('/'))
+    }
 }
 
 pub fn http_client() -> reqwest::Client {
@@ -66,10 +83,12 @@ impl GmailClient {
             tokens,
             limiter: QuotaLimiter::default(),
             base: DEFAULT_BASE_URL.into(),
+            upload_base: upload_base_of(DEFAULT_BASE_URL),
         }
     }
     pub fn with_base_url(mut self, base: impl Into<String>) -> Self {
         self.base = base.into();
+        self.upload_base = upload_base_of(&self.base);
         self
     }
     pub fn tokens(&self) -> &TokenManager {
@@ -385,6 +404,150 @@ impl GmailClient {
         Ok(m)
     }
 
+    /// `messages.send` through the resumable upload: a session is opened
+    /// with the message's metadata, then the RFC 822 bytes go up in
+    /// `UPLOAD_CHUNK` pieces, `progress(sent, total)` after each. Gmail
+    /// answers 308 between chunks and the message on the last one. A 401
+    /// on the session request refreshes the token once, as every call
+    /// does; a chunk that fails hands the error to the caller's backoff
+    /// (the session is not resumed across attempts: a send is one job).
+    pub async fn send_message_resumable(
+        &self,
+        rfc822: &[u8],
+        thread_id: Option<&str>,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<MessageRefJson> {
+        self.limiter.acquire(cost::SEND).await;
+        let total = rfc822.len() as u64;
+        let url = format!("{}/messages/send?uploadType=resumable", self.upload_base);
+        let meta = match thread_id {
+            Some(t) => serde_json::json!({ "threadId": t }),
+            None => serde_json::json!({}),
+        };
+        let mut refreshed = false;
+        let session = loop {
+            let token = self.tokens.access_token().await?;
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&token)
+                .header("X-Upload-Content-Type", "message/rfc822")
+                .header("X-Upload-Content-Length", total.to_string())
+                .json(&meta)
+                .send()
+                .await
+                .map_err(|e| RiddleError::provider(format!("Gmail unreachable: {e}")))?;
+            let status = resp.status().as_u16();
+            if (200..300).contains(&status) {
+                break resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        RiddleError::provider("Gmail opened no upload session (no Location)")
+                    })?;
+            }
+            if status == 401 && !refreshed {
+                refreshed = true;
+                self.tokens.invalidate();
+                continue;
+            }
+            let text = resp.text().await.unwrap_or_default();
+            let err = map_http_error(status, None, &text, false, self.tokens.client_id());
+            if err.kind == ErrorKind::ProviderAuth {
+                self.tokens.invalidate();
+            }
+            return Err(err);
+        };
+        rdebug!(
+            Category::Actions,
+            "gmail resumable upload opened for {} bytes",
+            total
+        );
+        let mut offset = 0usize;
+        loop {
+            let end = (offset + UPLOAD_CHUNK).min(rfc822.len());
+            let chunk = rfc822[offset..end].to_vec();
+            let token = self.tokens.access_token().await?;
+            let resp = self
+                .http
+                .put(&session)
+                .bearer_auth(&token)
+                .header("Content-Length", chunk.len().to_string())
+                .header(
+                    "Content-Range",
+                    format!("bytes {}-{}/{}", offset, end.saturating_sub(1), total),
+                )
+                .body(chunk)
+                .send()
+                .await
+                .map_err(|e| RiddleError::provider(format!("Gmail upload failed: {e}")))?;
+            let status = resp.status().as_u16();
+            if status == 308 {
+                // Resume Incomplete: Gmail says how far it has.
+                offset = resp
+                    .headers()
+                    .get("range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|r| r.rsplit('-').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .map(|last| last + 1)
+                    .unwrap_or(end);
+                progress(offset as u64, total);
+                continue;
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if (200..300).contains(&status) {
+                progress(total, total);
+                let m: MessageRefJson = serde_json::from_str(&text).map_err(|e| {
+                    RiddleError::provider(format!(
+                        "Gmail returned an unreadable send response: {e}"
+                    ))
+                })?;
+                rinfo!(
+                    Category::Actions,
+                    "gmail sent message {} by resumable upload ({} bytes)",
+                    m.id,
+                    total
+                );
+                return Ok(m);
+            }
+            let err = map_http_error(status, None, &text, false, self.tokens.client_id());
+            if err.kind == ErrorKind::ProviderAuth {
+                self.tokens.invalidate();
+            }
+            return Err(err);
+        }
+    }
+
+    /// `users.messages.attachments.get`: the part's bytes, base64url in the
+    /// response, decoded here. Logged by ids and size only.
+    pub async fn get_attachment(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            data: String,
+        }
+        let body: Body = self
+            .get_json(
+                &format!("messages/{message_id}/attachments/{attachment_id}"),
+                &[],
+                cost::ATTACHMENT_GET,
+                false,
+            )
+            .await?;
+        let bytes = parse::decode_base64url(&body.data);
+        rinfo!(
+            Category::Sync,
+            "gmail attachment {} of message {} fetched: {} bytes",
+            attachment_id,
+            message_id,
+            bytes.len()
+        );
+        Ok(bytes)
+    }
+
     pub async fn trash(&self, id: &str) -> Result<()> {
         let _: Option<serde_json::Value> = self
             .post_json(
@@ -417,3 +580,21 @@ impl GmailClient {
 }
 
 pub use parse::message_from_json;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_upload_endpoint_sits_beside_the_api_base() {
+        assert_eq!(
+            upload_base_of(DEFAULT_BASE_URL),
+            "https://gmail.googleapis.com/upload/gmail/v1/users/me"
+        );
+        assert_eq!(
+            upload_base_of("http://127.0.0.1:9/gmail/v1/users/me"),
+            "http://127.0.0.1:9/upload/gmail/v1/users/me"
+        );
+        assert_eq!(upload_base_of("http://x/"), "http://x/upload");
+    }
+}

@@ -64,6 +64,8 @@ export function matchPlace(row: MailPlace, q: string): boolean {
 /** The place's trail for the list header: `Label › Work › Northwind › Github`. */
 export function placeTrail(place: string | null, places: MailPlaces | undefined): { kind: string | null; parts: string[] } {
   if (!place || place === 'all') return { kind: null, parts: ['All mail'] }
+  // Not a mailbox at Gmail: Riddle's own place for mail waiting to go (§8).
+  if (place === 'outbox') return { kind: null, parts: ['Outbox'] }
   const found = places ? allPlaces(places).find((p) => p.place === place) : undefined
   const [kind, ...rest] = place.split(':')
   const name = found?.name ?? rest.join(':')

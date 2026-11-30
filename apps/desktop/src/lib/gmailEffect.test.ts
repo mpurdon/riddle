@@ -14,6 +14,7 @@ const dig = (projection: Dig['projection'], provider: Dig['provider'] = 'gmail')
   shadowStartedAt: null,
   disabled: false,
   createdAt: '2026-09-01T00:00:00Z',
+  aliases: [],
 })
 
 describe('the toast says what a move did to the mailbox', () => {
@@ -33,6 +34,19 @@ describe('the toast says what a move did to the mailbox', () => {
   it('says the dev build is holding the change until it is sent', () => {
     expect(gmailEffectLine('move_to_spoil', {}, { dig: dig('full'), dev: true, armed: false })).toBe('held: waits for you to send it (dev build)')
     expect(gmailEffectLine('move_to_spoil', {}, { dig: dig('full'), dev: true, armed: true })).toBe('labelled and archived in Gmail')
+  })
+  it('says what the fast actions did in Gmail: read state, the star, Trash and Spam', () => {
+    expect(gmailEffectLine('mark_read', { messageIds: ['m'] }, { dig: dig('labels_only') })).toBe('marked read in Gmail')
+    expect(gmailEffectLine('mark_unread', {}, { dig: dig('full') })).toBe('marked unread in Gmail')
+    expect(gmailEffectLine('star_messages', { starred: true }, { dig: dig('full') })).toBe('starred in Gmail')
+    expect(gmailEffectLine('star_messages', { starred: false }, { dig: dig('full') })).toBe('unstarred in Gmail')
+    expect(gmailEffectLine('move_to_trash', {}, { dig: dig('full') })).toBe("moved to Gmail's Trash")
+    expect(gmailEffectLine('report_spam', {}, { dig: dig('full') })).toBe('reported as spam to Gmail')
+    expect(gmailEffectLine('not_spam', {}, { dig: dig('full') })).toBe("removed from Gmail's Spam")
+    // Still Riddle only with Gmail changes off, and held on an unarmed dev build, like every other write.
+    expect(gmailEffectLine('mark_read', {}, { dig: dig('none') })).toBe('Riddle only')
+    expect(gmailEffectLine('move_to_trash', {}, { dig: dig('full'), dev: true, armed: false })).toBe('held: waits for you to send it (dev build)')
+    expect(gmailEffectLine('move_to_trash', {}, { dig: dig('full', 'fixture') })).toBe("moved to the test mailbox's Trash")
   })
   it('names the test mailbox and stays quiet for moves that never reach a mailbox', () => {
     expect(gmailEffectLine('archive_messages', {}, { dig: dig('full', 'fixture') })).toBe('archived in the test mailbox')

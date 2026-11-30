@@ -111,6 +111,9 @@ pub const COMMANDS: &[&str] = &[
     "list_expeditions",
     "get_expedition",
     "list_drafts",
+    "get_draft",
+    "list_scheduled",
+    "suggest_recipients",
     "get_user_profile",
     "read_trace",
     "recent_traces",
@@ -155,6 +158,9 @@ pub const COMMANDS: &[&str] = &[
     "log_categories",
     "export_diagnostics",
     "clear_caches",
+    "fetch_attachment",
+    "inline_images",
+    "parse_invite",
 ];
 
 pub async fn call(app: &Arc<App>, command: &str, args: Value) -> Result<Value> {
@@ -188,6 +194,20 @@ pub async fn call(app: &Arc<App>, command: &str, args: Value) -> Result<Value> {
         }
         "get_thread" => {
             serde_json::to_value(app.get_thread(&arg(&args, "digId")?, &arg(&args, "threadId")?)?)?
+        }
+        // Reads that may call the provider once: the bytes are cached after.
+        "fetch_attachment" => {
+            let (dig, id) = message_args(&args)?;
+            let attachment_id: String = arg(&args, "attachmentId")?;
+            serde_json::to_value(app.fetch_attachment(&dig, &id, &attachment_id).await?)?
+        }
+        "inline_images" => {
+            let (dig, id) = message_args(&args)?;
+            serde_json::to_value(app.inline_images(&dig, &id).await?)?
+        }
+        "parse_invite" => {
+            let (dig, id) = message_args(&args)?;
+            serde_json::to_value(app.parse_invite(&dig, &id).await?)?
         }
         "explain" => {
             let (dig, id) = message_args(&args)?;
@@ -289,10 +309,19 @@ pub async fn call(app: &Arc<App>, command: &str, args: Value) -> Result<Value> {
             repo::expeditions::get(&index, &arg(&args, "expeditionId")?)?
                 .ok_or_else(|| RiddleError::not_found("expedition"))?,
         )?,
-        "list_drafts" => {
-            let store = app.stores.dig(&arg(&args, "digId")?)?;
-            serde_json::to_value(repo::drafts::list(&store)?)?
-        }
+        "list_drafts" => serde_json::to_value(app.list_drafts(
+            opt::<DigId>(&args, "digId").as_ref(),
+            opt::<bool>(&args, "includeScheduled").unwrap_or(false),
+        )?)?,
+        "get_draft" => serde_json::to_value(
+            app.get_draft(&arg(&args, "digId")?, &arg::<String>(&args, "draftId")?)?,
+        )?,
+        "list_scheduled" => serde_json::to_value(app.list_scheduled()?)?,
+        "suggest_recipients" => serde_json::to_value(app.suggest_recipients(
+            &opt::<String>(&args, "q").unwrap_or_default(),
+            opt::<DigId>(&args, "digId").as_ref(),
+            opt::<u32>(&args, "limit").unwrap_or(8),
+        )?)?,
         "get_user_profile" => serde_json::to_value(repo::user_profile::get(&index)?)?,
         "read_trace" => {
             serde_json::to_value(app.read_trace(&arg(&args, "digId")?, &arg(&args, "traceId")?)?)?

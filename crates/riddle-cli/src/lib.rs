@@ -1,8 +1,12 @@
 //! What `riddle decide --preview` and `riddle trace` say to a person on
-//! stderr, beside the JSON they print on stdout for a script (17 Oct 2026).
-//! The words are built here from the stored structures with a fixed
-//! vocabulary, never by a model, so two runs over the same trace read the
-//! same, and so the formatting can be tested without a store.
+//! stderr, beside the JSON they print on stdout for a script (17 Oct 2026),
+//! and the small resolutions the mail, draft and outbox verbs share
+//! (2 Nov 2026): which Dig a list of ids belongs to, which account a new
+//! draft is for, what a reply's draft looks like. The words are built here
+//! from the stored structures with a fixed vocabulary, never by a model, so
+//! two runs over the same trace read the same, and so the formatting can
+//! be tested without a store. The verbs themselves stay thin: the Actions
+//! validate.
 
 use riddle_app::App;
 use riddle_core::*;
@@ -21,6 +25,148 @@ pub fn message_ref(dig: Option<&str>, message: &str) -> Result<(DigId, MessageId
             "name the message by a riddle://message/… link, or give its id with --dig",
         )),
     }
+}
+
+/// Several messages for one bulk Action: each by link or by id with
+/// `--dig`, all in one Dig, because the Actions take one `digId`.
+pub fn message_refs(dig: Option<&str>, messages: &[String]) -> Result<(DigId, Vec<MessageId>)> {
+    let mut dig_id: Option<DigId> = None;
+    let mut ids = Vec::with_capacity(messages.len());
+    for m in messages {
+        let (d, id) = message_ref(dig, m)?;
+        match &dig_id {
+            Some(seen) if *seen != d => {
+                return Err(RiddleError::invalid(format!(
+                    "the messages are in two accounts ({seen} and {d}); run the command once per account"
+                )))
+            }
+            Some(_) => {}
+            None => dig_id = Some(d),
+        }
+        ids.push(id);
+    }
+    match dig_id {
+        Some(d) if !ids.is_empty() => Ok((d, ids)),
+        _ => Err(RiddleError::invalid("give at least one message id")),
+    }
+}
+
+/// `Name <a@b>` or `a@b`, as typed on the command line.
+pub fn address(raw: &str) -> Result<Address> {
+    riddle_mail::mime::parse_address(raw)
+        .ok_or_else(|| RiddleError::invalid(format!("not an address: {raw}")))
+}
+
+/// The account a new draft is for: `--dig`, or the one enabled account
+/// when there is exactly one.
+pub fn resolve_dig(app: &App, dig: Option<&str>) -> Result<DigId> {
+    if let Some(d) = dig.filter(|d| !d.is_empty()) {
+        return Ok(DigId::from(d));
+    }
+    let digs = app.list_digs()?;
+    match digs.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => Err(RiddleError::invalid("no account is connected")),
+        many => Err(RiddleError::invalid(format!(
+            "name the account with --dig: {}",
+            many.iter()
+                .map(|d| format!("{} ({})", d.id, d.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// A draft by id: in `--dig`, or in whichever enabled account holds it.
+pub fn find_draft(app: &App, dig: Option<&str>, draft_id: &str) -> Result<Draft> {
+    if let Some(d) = dig.filter(|d| !d.is_empty()) {
+        return app.get_draft(&DigId::from(d), draft_id);
+    }
+    app.list_drafts(None, true)?
+        .into_iter()
+        .find(|d| d.id == draft_id)
+        .ok_or_else(|| RiddleError::not_found(format!("no draft {draft_id}")))
+}
+
+/// The draft for `riddle draft reply`: to the Reply-To or the sender, in
+/// the original's thread, with `inReplyTo` set so `create_draft` quotes
+/// the original under an attribution line. The body is the caller's words.
+pub fn reply_draft(original: &Message, body: &str, plain: bool) -> Draft {
+    let to = original
+        .headers
+        .reply_to
+        .clone()
+        .unwrap_or_else(|| original.from.clone());
+    let subject = if original
+        .subject
+        .trim_start()
+        .get(..3)
+        .is_some_and(|s| s.eq_ignore_ascii_case("re:"))
+    {
+        original.subject.clone()
+    } else {
+        format!("Re: {}", original.subject)
+    };
+    Draft {
+        dig_id: original.dig_id.clone(),
+        thread_id: Some(original.thread_id.clone()),
+        in_reply_to: Some(original.id.clone()),
+        to: vec![to],
+        subject,
+        body_text: body.to_string(),
+        plain_text: plain,
+        ..Default::default()
+    }
+}
+
+fn addresses_words(a: &[Address]) -> String {
+    a.iter()
+        .map(|a| a.email.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Drafts for a person, one per line: id, account, recipients, subject,
+/// and the send time for a scheduled one (the Outbox).
+pub fn format_drafts(drafts: &[Draft]) -> String {
+    if drafts.is_empty() {
+        return "No drafts.".into();
+    }
+    drafts
+        .iter()
+        .map(|d| {
+            let mut line = format!(
+                "{} · {} · to {} · {}",
+                d.id,
+                d.dig_id,
+                if d.to.is_empty() {
+                    "nobody yet".to_string()
+                } else {
+                    addresses_words(&d.to)
+                },
+                if d.subject.is_empty() {
+                    "(no subject)"
+                } else {
+                    d.subject.as_str()
+                }
+            );
+            match d.send_at {
+                Some(at) if d.sending => {
+                    line.push_str(&format!(" · sending (was due {})", at.to_rfc3339()))
+                }
+                Some(at) => line.push_str(&format!(" · sends at {}", at.to_rfc3339())),
+                None => {}
+            }
+            if !d.attachments.is_empty() {
+                line.push_str(&format!(
+                    " · {}",
+                    riddle_core::text::plural(d.attachments.len(), "attachment")
+                ));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The trace behind a message's current decision (the Shadow proposal's
@@ -361,5 +507,74 @@ mod tests {
         let (d, m) = message_ref(Some("d2"), "m2").unwrap();
         assert_eq!((d.as_str(), m.as_str()), ("d2", "m2"));
         assert!(message_ref(None, "m3").is_err());
+    }
+
+    #[test]
+    fn a_bulk_verb_takes_links_and_ids_from_one_account_only() {
+        let (d, ids) = message_refs(
+            Some("d1"),
+            &["m1".to_string(), "riddle://message/d1/m2 (x)".to_string()],
+        )
+        .unwrap();
+        assert_eq!(d.as_str(), "d1");
+        assert_eq!(ids.len(), 2);
+        let two = message_refs(
+            None,
+            &[
+                "riddle://message/d1/m1".to_string(),
+                "riddle://message/d2/m2".to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(two.message.contains("two accounts"), "{}", two.message);
+        assert!(message_refs(Some("d1"), &[]).is_err());
+    }
+
+    #[test]
+    fn a_reply_goes_to_the_reply_to_in_the_thread_with_one_re_prefix() {
+        let mut o = riddle_mail::fixture::blank_message("d1", "p1");
+        o.subject = "Re: Numbers".into();
+        o.from = Address::new("janice@example.com", Some("Janice"));
+        o.headers.reply_to = Some(Address::new("replies@example.com", None));
+        let d = reply_draft(&o, "Thanks, Janice.", false);
+        assert_eq!(d.to[0].email, "replies@example.com");
+        assert_eq!(d.subject, "Re: Numbers");
+        assert_eq!(d.in_reply_to, Some(o.id.clone()));
+        assert_eq!(d.thread_id, Some(o.thread_id.clone()));
+        assert_eq!(d.body_text, "Thanks, Janice.");
+        o.headers.reply_to = None;
+        o.subject = "Numbers".into();
+        let d = reply_draft(&o, "x", true);
+        assert_eq!(d.to[0].email, "janice@example.com");
+        assert_eq!(d.subject, "Re: Numbers");
+        assert!(d.plain_text);
+    }
+
+    #[test]
+    fn the_draft_list_says_who_what_and_when_it_sends() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-11-03T09:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let drafts = vec![
+            Draft {
+                id: "dr_1".into(),
+                dig_id: DigId::from("d1"),
+                to: vec![Address::new("janice@example.com", None)],
+                subject: "Numbers".into(),
+                send_at: Some(at),
+                ..Default::default()
+            },
+            Draft {
+                id: "dr_2".into(),
+                dig_id: DigId::from("d1"),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            format_drafts(&drafts),
+            "dr_1 · d1 · to janice@example.com · Numbers · sends at 2026-11-03T09:00:00+00:00\n\
+             dr_2 · d1 · to nobody yet · (no subject)"
+        );
+        assert_eq!(format_drafts(&[]), "No drafts.");
     }
 }

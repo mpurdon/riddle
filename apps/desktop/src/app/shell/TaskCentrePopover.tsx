@@ -20,6 +20,17 @@ import { useTaskCentre } from '@/lib/queries'
 import { useUi } from '@/lib/stores'
 import { useAction } from '@/lib/useAction'
 import type { Job } from '@/bindings/Job'
+import type { PollingStatus } from '@/bindings/PollingStatus'
+
+const POLL_STATE_LABEL: Record<string, string> = { active: 'Active', away: 'Away', idle: 'Idle', quiet_hours: 'Quiet hours', manual: 'Manual' }
+
+/** "Idle, checking every 5 min · heard 2 minutes ago": the poll cadence and when a sync last got an answer (DAILY_DRIVER_PLAN §9). */
+export function pollingLine(p: PollingStatus): string {
+  const label = POLL_STATE_LABEL[p.state] ?? p.state
+  const every = p.everySeconds === null ? 'checking only when you ask' : `checking every ${fmtDuration(p.everySeconds)}`
+  const heard = p.heardAt ? `heard ${fmtRelative(p.heardAt)}` : 'nothing heard yet'
+  return `${label}, ${every} · ${heard}`
+}
 
 const dot: Record<string, string> = { ok: 'bg-moss', busy: 'bg-slate', bad: 'bg-rust', neutral: 'bg-clay', warn: 'bg-ochre' }
 
@@ -127,7 +138,12 @@ export function TaskCentrePopover() {
             </div>
           ) : null}
           <div className="mt-3 text-xs font-semibold uppercase tracking-wide text-clay">Background work</div>
-          {active.length === 0 ? <div className="mt-1 text-xs text-ink-2">{noAccounts ? 'Nothing running.' : 'Nothing running. Riddle polls Gmail every 30 to 60 seconds while awake.'}</div> : null}
+          {tc.data?.polling && !noAccounts ? (
+            <div className="mt-1 text-xs text-ink-2" role="status" aria-label="Checking for mail">
+              {pollingLine(tc.data.polling)}
+            </div>
+          ) : null}
+          {active.length === 0 ? <div className="mt-1 text-xs text-ink-2">{noAccounts || tc.data?.polling ? 'Nothing running.' : 'Nothing running. Riddle checks for mail every few seconds while you are here and less often when you are not.'}</div> : null}
           <ul className="mt-1 flex flex-col gap-2">
             {active.map((j) => (
               <JobRow key={j.id} job={j} />

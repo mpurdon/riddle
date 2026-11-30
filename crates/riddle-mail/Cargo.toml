@@ -11,12 +11,15 @@ riddle-observability.workspace = true
 riddle-store.workspace = true
 riddle-actions.workspace = true
 riddle-credentials.workspace = true
+riddle-settings.workspace = true
+riddle-jobs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 uuid.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
@@ -24,6 +27,8 @@ sha2.workspace = true
 hex.workspace = true
 base64 = "0.22"
 ammonia = "4"
+# The tokenizer behind ammonia, for the deterministic HTML-to-text in `mime`.
+html5ever = "0.40"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

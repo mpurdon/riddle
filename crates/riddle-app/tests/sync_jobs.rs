@@ -109,6 +109,7 @@ async fn a_restart_resumes_the_first_sync_from_its_token_rather_than_restarting(
     let config = AppConfig {
         data_dir: Some(dir.join("data")),
         config_dir: Some(dir.join("config")),
+        cache_dir: Some(dir.join("cache")),
         dev: true,
         build: BuildStamp::from_env_vars("0", None, None, None, "test"),
         keychain_service: "dev.codenaked.riddle.test".into(),

@@ -665,6 +665,14 @@ impl ToolLoop {
             ReadTool::ListActivity => self.reads.list_activity(scope, args.clone()).await,
             ReadTool::SimulateMesh => self.reads.simulate_mesh(scope, args.clone()).await,
             ReadTool::MeshCorrections => self.reads.mesh_corrections(scope, args.clone()).await,
+            ReadTool::FindPeople => self.reads.find_people(scope, args.clone()).await,
+            ReadTool::ListDrafts => self.reads.list_drafts(scope, args.clone()).await,
+            ReadTool::GetDraft => {
+                self.reads
+                    .get_draft(scope, &DigId::from(s("digId")?), &s("draftId")?)
+                    .await
+            }
+            ReadTool::ListScheduled => self.reads.list_scheduled(scope, args.clone()).await,
         }
     }
 }

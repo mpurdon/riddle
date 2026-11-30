@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "The main window gets IPC, URL opening, dialogs and window state. Credentials, provider calls and the store live in Rust.",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-set-title",
@@ -14,6 +16,17 @@
     "window-state:default",
     "notification:default",
     "opener:allow-reveal-item-in-dir",
-    { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }, { "url": "mailto:*" }] }
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        {
+          "url": "https://*"
+        },
+        {
+          "url": "mailto:*"
+        }
+      ]
+    },
+    "core:webview:allow-create-webview-window"
   ]
 }

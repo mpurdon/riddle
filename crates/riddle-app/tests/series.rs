@@ -16,9 +16,19 @@ const SENDER: &str = "coach@jots.example";
 
 fn reminder(dig: &DigId, pid: &str, hours_ago: i64) -> Message {
     let mut m = riddle_mail::fixture::blank_message(dig.as_str(), pid);
-    // Milliseconds, as the store keeps them.
-    m.date = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 3)
-        - chrono::Duration::hours(hours_ago);
+    // Milliseconds, as the store keeps them. Hours are counted in local
+    // civil time, so "a day ago" is the same local hour yesterday even
+    // across the end of daylight saving: a week of reminders built from
+    // 24-hour steps put two on one local day the night the clocks went
+    // back (3 Nov 2026) and read as off schedule.
+    use chrono::TimeZone;
+    let now_local = chrono::Local::now().naive_local() - chrono::Duration::hours(hours_ago);
+    let at = chrono::Local
+        .from_local_datetime(&now_local)
+        .earliest()
+        .unwrap_or_else(chrono::Local::now)
+        .with_timezone(&chrono::Utc);
+    m.date = chrono::SubsecRound::trunc_subsecs(at, 3);
     m.subject = "Time to write, Matthew!".into();
     m.from = Address::new(SENDER, None);
     m.to = vec![Address::new("me@example.com", None)];

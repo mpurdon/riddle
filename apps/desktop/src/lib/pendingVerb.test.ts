@@ -39,6 +39,17 @@ describe('the verb on a pending Action', () => {
     expect(pendingVerb(p)).toEqual({ button: 'Add to Never Hidden', line: 'Add lena@example.com to Never Hidden' })
   })
 
+  it('the fast actions name their verb, and a star says which way it goes', () => {
+    const over = (action: string, realArguments: Record<string, unknown> = {}) => pendingVerb({ ...base, action, summary: 'Over 200 messages', realArguments })
+    expect(over('mark_read').button).toBe('Mark as read')
+    expect(over('mark_unread').button).toBe('Mark as unread')
+    expect(over('star_messages', { starred: true }).button).toBe('Star')
+    expect(over('star_messages', { starred: false }).button).toBe('Unstar')
+    expect(over('move_to_trash')).toEqual({ button: "Move to Gmail's Trash", line: 'Over 200 messages' })
+    expect(over('report_spam').button).toBe('Report spam')
+    expect(over('not_spam').button).toBe('Not spam')
+  })
+
   it('an unmapped action falls back to the given word and the summary', () => {
     const p = { ...base, action: 'rebuild_index', summary: 'Rebuild the index' }
     expect(pendingVerb(p)).toEqual({ button: 'Approve', line: 'Rebuild the index' })

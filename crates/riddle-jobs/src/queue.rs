@@ -135,6 +135,7 @@ impl JobQueue {
             .to_value(),
             cancellable: spec.cancellable,
             attempts: 0,
+            due_at: spec.due_at,
             created_at: now,
             started_at: None,
             finished_at: None,
@@ -191,19 +192,21 @@ impl JobQueue {
     }
 
     /// Jobs the scheduler may start now: queued, not held, not backing off,
-    /// and not globally paused.
+    /// due (`Job::due_at`), and not globally paused.
     pub fn runnable(&self) -> Vec<Job> {
         let inner = self.inner.lock();
         if !inner.paused.is_empty() {
             return vec![];
         }
         let now = tokio::time::Instant::now();
+        let wall = self.clock.now();
         let mut v: Vec<Job> = inner
             .jobs
             .values()
             .filter(|j| j.status == JobStatus::Queued)
             .filter(|j| !inner.held.contains_key(&j.id))
             .filter(|j| inner.not_before.get(&j.id).is_none_or(|t| *t <= now))
+            .filter(|j| j.due_at.is_none_or(|t| t <= wall))
             .cloned()
             .collect();
         // Ids are UUIDv7, so they break ties between jobs created in the same
@@ -217,10 +220,13 @@ impl JobQueue {
         v
     }
 
-    /// The earliest back-off expiry, so the scheduler can sleep until then.
+    /// The earliest moment a queued job becomes runnable again: a back-off
+    /// expiry or a due time, so the scheduler can sleep until then. A
+    /// scheduled send is due to the second; waiting for the idle tick
+    /// would make a ten-second undo window a fifteen-second one.
     pub fn next_backoff(&self) -> Option<tokio::time::Instant> {
         let inner = self.inner.lock();
-        inner
+        let backoff = inner
             .not_before
             .iter()
             .filter(|(id, _)| {
@@ -230,7 +236,54 @@ impl JobQueue {
                     .is_some_and(|j| j.status == JobStatus::Queued)
             })
             .map(|(_, t)| *t)
-            .min()
+            .min();
+        let wall = self.clock.now();
+        let due = inner
+            .jobs
+            .values()
+            .filter(|j| j.status == JobStatus::Queued)
+            .filter_map(|j| j.due_at)
+            .map(|t| {
+                let wait = (t - wall).to_std().unwrap_or_default();
+                tokio::time::Instant::now() + wait
+            })
+            .min();
+        match (backoff, due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether a queued job is waiting only for its due time, for the
+    /// runner's idle check: it is not work in progress.
+    pub fn is_waiting_for_due(&self, id: &JobId) -> bool {
+        let inner = self.inner.lock();
+        let wall = self.clock.now();
+        inner
+            .jobs
+            .get(id)
+            .is_some_and(|j| j.status == JobStatus::Queued && j.due_at.is_some_and(|t| t > wall))
+    }
+
+    /// The active job of a kind for a Dig with this payload (the dedupe key
+    /// `enqueue` uses), so the Action that queued it can cancel it.
+    pub fn find_active(
+        &self,
+        kind: riddle_core::JobKind,
+        dig_id: Option<&riddle_core::DigId>,
+        payload: &serde_json::Value,
+    ) -> Option<Job> {
+        let hash = payload_hash(payload);
+        let inner = self.inner.lock();
+        inner
+            .jobs
+            .values()
+            .find(|j| {
+                j.kind == kind
+                    && j.dig_id.as_ref() == dig_id
+                    && payload_hash(&JobEnvelope::of(j).payload) == hash
+            })
+            .map(|j| self.visible_locked(&inner, j))
     }
 
     // ------------------------------------------------------------ transitions

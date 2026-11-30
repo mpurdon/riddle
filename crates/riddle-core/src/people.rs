@@ -69,6 +69,23 @@ impl Person {
     }
 }
 
+/// One suggestion for a To/Cc/Bcc field (`suggest_recipients`, the
+/// Director's `find_people`): the address to use, a name when People knows
+/// one, a gloss built deterministically from what People counted ("wrote to
+/// them 3 times, last 2 days ago", "never written to"), and a warning when
+/// the sender has failed authentication or been marked spam. Warned people
+/// are still offered: the user may be writing to tell them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Recipient {
+    pub email: String,
+    pub name: Option<String>,
+    pub gloss: String,
+    #[ts(optional)]
+    pub warning: Option<String>,
+}
+
 /// How regularly a sender writes, classified from arrival dates by
 /// `riddle_people::cadence_of` in the user's timezone. A fact, not a
 /// judgment: a daily sender is daily whether it sends a journal prompt or a

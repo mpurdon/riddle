@@ -33,6 +33,7 @@ impl AppState {
         let app = App::open(AppConfig {
             data_dir: Some(dirs.data.clone()),
             config_dir: Some(dirs.config.clone()),
+            cache_dir: Some(dirs.cache.clone()),
             dev: profile.is_dev(),
             build: build.clone(),
             keychain_service: profile.keychain_service(),

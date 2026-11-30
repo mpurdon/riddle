@@ -21,7 +21,7 @@ chrono.workspace = true
 parking_lot.workspace = true
 sha2.workspace = true
 rand.workspace = true
-base64 = "0.22"
+base64.workspace = true
 url = "2"
 
 [dev-dependencies]

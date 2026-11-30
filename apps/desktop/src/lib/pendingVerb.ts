@@ -100,6 +100,18 @@ export function pendingVerb(p: PendingAction, fallback = 'Approve'): PendingVerb
       return { button: 'Snooze', line: p.summary }
     case 'permanent_delete':
       return { button: "Move to Gmail's Trash", line: p.summary }
+    case 'mark_read':
+      return { button: 'Mark as read', line: p.summary }
+    case 'mark_unread':
+      return { button: 'Mark as unread', line: p.summary }
+    case 'star_messages':
+      return { button: real.starred === false ? 'Unstar' : 'Star', line: p.summary }
+    case 'move_to_trash':
+      return { button: "Move to Gmail's Trash", line: p.summary }
+    case 'report_spam':
+      return { button: 'Report spam', line: p.summary }
+    case 'not_spam':
+      return { button: 'Not spam', line: p.summary }
     case 'remove_dig':
       return { button: 'Remove the account', line: p.summary }
     case 'merge_strata':

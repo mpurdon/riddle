@@ -12,7 +12,7 @@
  */
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Archive, Clock, Flag, Layers, Trash2 } from 'lucide-react'
+import { Archive, Clock, Ellipsis, Flag, Layers, Mail, MailOpen, PackageX, Star, StarOff, Trash2 } from 'lucide-react'
 import type { MessageSummary } from '@/bindings/MessageSummary'
 import { fmtBy, plural } from '@/lib/format'
 import { followUpArgs } from '@/lib/selectors'
@@ -20,16 +20,23 @@ import { keyHint } from '@/lib/shortcuts'
 import { useAction } from '@/lib/useAction'
 import { useListNav } from '@/lib/useListNav'
 import type { Handlers } from '@/lib/useShortcuts'
+import { messageRoute, openMessageWindow, printMessage } from '@/lib/window'
 import { Button } from '@/components/ui/Button'
+import { Menu } from '@/components/ui/Menu'
 import { Note } from '@/components/ui/Note'
 import { ActionHelpButton } from '@/components/ActionHelp'
 import { FollowUpMenu, SnoozeMenu, StrataPicker } from '@/components/Bits'
 import { FollowUpOverlay, SnoozeOverlay } from '@/components/OverlayList'
 import { outcomeOf, targetLabel } from '@/features/finds/model'
 import { useBulkRun } from '@/features/finds/useBulkRun'
+import { isStarred, isUnread } from './MessageList'
 import { scrollToPreviewWhy } from './MessagePreview'
 import { openFromList } from './queue'
 import { runPerDig } from './runPerDig'
+
+/** Every target is read, so the verb on offer is Unread; every one starred, so it is Unstar. An empty target set reads as neither. */
+export const allRead = (ms: MessageSummary[]): boolean => ms.length > 0 && ms.every((m) => !isUnread(m))
+export const allStarred = (ms: MessageSummary[]): boolean => ms.length > 0 && ms.every(isStarred)
 
 export type MessageTriage = ReturnType<typeof useMessageTriage>
 
@@ -63,6 +70,8 @@ export function useMessageTriage(items: MessageSummary[]) {
   const showWhy = () => scrollToPreviewWhy(() => list.current && open(list.current, '#why'))
   /** "Archive (cursor)" or "Archive 3 selected": the button says what it acts on. */
   const name = (verb: string) => targetLabel(verb, list.selected.size, true)
+  /** ⇧S: star the targets, or unstar them when every one is starred already. */
+  const star = () => bulk('star_messages', { starred: !allStarred(targets()) })
   const shortcuts: Handlers = {
     archive: () => void bulk('archive_messages'),
     spoil: () => void bulk('move_to_spoil'),
@@ -71,14 +80,29 @@ export function useMessageTriage(items: MessageSummary[]) {
     snooze_message: () => targets().length && setSnoozeOpen(true),
     follow_up: () => targets().length && setFollowUpOpen(true),
     reply: () => list.current && open(list.current, '?reply=1'),
+    reply_all: () => list.current && open(list.current, '?reply=all'),
     forward: () => list.current && open(list.current, '?forward=1'),
+    mark_read: () => void bulk('mark_read'),
+    mark_unread: () => void bulk('mark_unread'),
+    star: () => void star(),
+    trash: () => void bulk('move_to_trash'),
     why_message: showWhy,
+    // ⌘P prints the preview pane's frame (the page, when the pane is not shown); ⌘O opens the cursor row in its own window.
+    print: () => printMessage(document.querySelector('[aria-label="Preview"]') ?? document),
+    open_window: () => {
+      const m = list.current
+      if (!m) return
+      void openMessageWindow(m.digId, m.id, m.subject || '(no subject)').then((how) => {
+        if (how === 'here') nav(messageRoute(m.digId, m.id))
+      })
+    },
   }
   return {
     list,
     open,
     targets,
     bulk,
+    star,
     followUp,
     showWhy,
     name,
@@ -88,15 +112,34 @@ export function useMessageTriage(items: MessageSummary[]) {
   }
 }
 
-/** The header's verbs, each naming its target. The page shows it only while there is a cursor row or a selection. */
+/**
+ * The header's verbs, each naming its target. The page shows it only while
+ * there is a cursor row or a selection. Read/Unread and Star/Unstar are one
+ * button each that flips by the targets' state; Trash owns the bin icon,
+ * so Spoil (Riddle's own place, nothing deleted) took a crate instead.
+ * Report spam is deliberate, not a reflex: it lives under the overflow
+ * menu and in the palette, with no key.
+ */
 export function MessageToolbar({ triage: t, digId }: { triage: MessageTriage; digId: string | null }) {
+  const ms = t.targets()
+  const read = allRead(ms)
+  const starred = allStarred(ms)
   return (
     <>
       <Button size="sm" icon={<Archive />} onClick={() => void t.bulk('archive_messages')} title={`Archive: record as Filed (${keyHint('archive')})`}>
         {t.name('Archive')}
       </Button>
-      <Button size="sm" icon={<Trash2 />} onClick={() => void t.bulk('move_to_spoil')} title={`Move to Spoil (${keyHint('spoil')})`}>
+      <Button size="sm" icon={<PackageX />} onClick={() => void t.bulk('move_to_spoil')} title={`Move to Spoil (${keyHint('spoil')})`}>
         {t.name('Spoil')}
+      </Button>
+      <Button size="sm" icon={read ? <Mail /> : <MailOpen />} onClick={() => void t.bulk(read ? 'mark_unread' : 'mark_read')} title={read ? `Mark as unread (${keyHint('mark_unread')})` : `Mark as read (${keyHint('mark_read')})`}>
+        {t.name(read ? 'Unread' : 'Read')}
+      </Button>
+      <Button size="sm" icon={starred ? <StarOff /> : <Star />} onClick={() => void t.star()} title={`${starred ? 'Unstar' : 'Star'}: Gmail's star; the Priority inbox picks starred mail up (${keyHint('star')})`}>
+        {t.name(starred ? 'Unstar' : 'Star')}
+      </Button>
+      <Button size="sm" icon={<Trash2 />} onClick={() => void t.bulk('move_to_trash')} title={`Move to Gmail's Trash; Undo puts it back (${keyHint('trash')})`}>
+        {t.name('Trash')}
       </Button>
       <Button size="sm" icon={<Layers />} onClick={() => t.overlays.setStrataOpen(true)} title={`Add a Stratum (${keyHint('label')})`}>
         {t.name('Stratum')}
@@ -121,6 +164,12 @@ export function MessageToolbar({ triage: t, digId }: { triage: MessageTriage; di
       <Button size="sm" variant="danger" onClick={() => void t.bulk('mark_contamination')} title={`Mark as Contamination (${keyHint('contamination')})`}>
         {t.name('Contamination')}
       </Button>
+      <Menu
+        label="More"
+        align="end"
+        items={[{ label: t.name('Report spam'), danger: true, onSelect: () => void t.bulk('report_spam') }]}
+        trigger={<Button size="sm" variant="ghost" icon={<Ellipsis />} title="More: report spam (marks it Contamination and tells Gmail)" aria-label="More actions" />}
+      />
       <ActionHelpButton group="message" digId={digId} />
     </>
   )

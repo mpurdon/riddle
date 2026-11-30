@@ -1,6 +1,8 @@
 import { lazy, Suspense, type ReactNode } from 'react'
 import { createHashRouter, Navigate } from 'react-router-dom'
 import { Shell } from './shell/Shell'
+// The composer is already in the shell bundle (the slide-over), so its popped-out page is not split off.
+import ComposePage from '@/features/messages/composer'
 
 const SummaryPage = lazy(() => import('@/features/summary/SummaryPage'))
 const FindsPage = lazy(() => import('@/features/finds/FindsPage'))
@@ -36,6 +38,9 @@ export const router = createHashRouter([
       { path: 'priority', element: <S><PriorityPage /></S> },
       { path: 'inbox', element: <S><InboxPage /></S> },
       { path: 'inbox/:digId/:messageId', element: <S><MessagePage /></S> },
+      // The same page at its own address, for a message opened in its own window (⌘O) and for riddle://message links.
+      { path: 'message/:digId/:messageId', element: <S><MessagePage /></S> },
+      { path: 'compose/:digId/:draftId', element: <ComposePage /> },
       { path: 'spoil', element: <S><SpoilPage /></S> },
       { path: 'contamination', element: <S><ContaminationPage /></S> },
       { path: 'strata', element: <S><StrataPage /></S> },

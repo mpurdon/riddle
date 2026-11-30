@@ -27,6 +27,12 @@ export interface Toast {
 interface ToastState {
   toasts: Toast[]
   push: (t: Omit<Toast, 'id' | 'createdAt' | 'ttlMs'> & { ttlMs?: number }) => number
+  /**
+   * Change a toast that is still showing: "Sending in 10 s · Undo" becomes
+   * "Sent" once the delay has run, with its Undo gone and a fresh ttl. A
+   * toast already dismissed is left alone.
+   */
+  update: (id: number, patch: Partial<Omit<Toast, 'id' | 'createdAt' | 'action'>> & { action?: Toast['action'] | null }) => void
   dismiss: (id: number) => void
 }
 
@@ -39,6 +45,17 @@ export const useToasts = create<ToastState>((set) => ({
     set((s) => ({ toasts: [...s.toasts.slice(-4), toast] }))
     return id
   },
+  update: (id, patch) =>
+    set((s) => ({
+      toasts: s.toasts.map((x) => {
+        if (x.id !== id) return x
+        const { action, ...rest } = patch
+        const next: Toast = { ...x, ...rest, createdAt: Date.now() }
+        if (action === null) delete next.action
+        else if (action) next.action = action
+        return next
+      }),
+    })),
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })),
 }))
 
@@ -156,19 +173,30 @@ export const useDirector = create<DirectorState>((set) => ({
 
 export interface ComposerOpen {
   digId: string
+  /** `id` is '' until the first save creates the draft (a new message); a reply is created on open so its quote arrives at once. */
   draft: Draft
-  mode: 'new' | 'reply' | 'forward'
+  mode: 'new' | 'reply' | 'forward' | 'edit'
+  /**
+   * Edit from a Director send card: the proposal stays pending and the
+   * composer's own Send confirms it instead of invoking a new send.
+   */
+  pending?: PendingAction | null
+  /** Shown in the full content area (the `/compose/:digId/:draftId` route) rather than as the slide-over. */
+  popped?: boolean
 }
 
 interface ComposerState {
   open: ComposerOpen | null
   show: (c: ComposerOpen) => void
+  /** The slide-over and the popped-out page share the one open draft; this flips which shows it. */
+  setPopped: (popped: boolean) => void
   close: () => void
 }
 
 export const useComposer = create<ComposerState>((set) => ({
   open: null,
   show: (open) => set({ open }),
+  setPopped: (popped) => set((s) => (s.open ? { open: { ...s.open, popped } } : s)),
   close: () => set({ open: null }),
 }))
 

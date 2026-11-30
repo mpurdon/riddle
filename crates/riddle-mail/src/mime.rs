@@ -237,9 +237,27 @@ fn quote_name(n: &str) -> String {
     }
 }
 
-/// Build an RFC 5322 message with a text part and an optional HTML
-/// alternative. The `Message-ID` is generated here so a reply can reference
-/// it before the provider echoes it back.
+/// Build an RFC 5322 message: a text part with an optional HTML
+/// alternative, inline parts the HTML references by `cid:` in a
+/// `multipart/related` around that, and files in a `multipart/mixed` around
+/// everything (`DAILY_DRIVER_PLAN` §6). The `Message-ID` is generated here
+/// so a reply can reference it before the provider echoes it back.
+///
+/// ```text
+/// multipart/mixed
+/// ├── multipart/related
+/// │   ├── multipart/alternative
+/// │   │   ├── text/plain
+/// │   │   └── text/html
+/// │   └── image/png (inline, Content-ID)
+/// └── application/pdf (attachment)
+/// ```
+///
+/// Each level is left out when it has nothing to hold: a text-only
+/// message is a single part, as before. Attachment bytes are base64 in
+/// 76-column lines; a filename that is not ASCII goes as an RFC 2231
+/// `filename*` parameter (and an encoded word in `name`), which Gmail,
+/// Apple Mail and Outlook all read.
 pub fn build_rfc822(
     m: &crate::provider::OutgoingMessage,
     message_id: &str,
@@ -285,30 +303,447 @@ pub fn build_rfc822(
         s.push_str(&format!("References: {}\r\n", m.references.join(" ")));
     }
     s.push_str("MIME-Version: 1.0\r\n");
-    match &m.body_html {
-        Some(html) => {
-            let boundary = format!(
-                "=_riddle_{}",
-                &message_id
-                    .trim_matches(|c| c == '<' || c == '>')
-                    .replace('@', "_")
-            );
-            s.push_str(&format!(
-                "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n"
-            ));
-            s.push_str(&format!("--{boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"));
-            s.push_str(&m.body_text.replace('\n', "\r\n"));
-            s.push_str(&format!("\r\n--{boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"));
-            s.push_str(&html.replace('\n', "\r\n"));
-            s.push_str(&format!("\r\n--{boundary}--\r\n"));
-        }
-        None => {
-            s.push_str("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n");
-            s.push_str(&m.body_text.replace('\n', "\r\n"));
-            s.push_str("\r\n");
+    let stem = message_id
+        .trim_matches(|c| c == '<' || c == '>')
+        .replace('@', "_");
+    let body = body_part(m, &stem);
+    let (inline, files): (Vec<_>, Vec<_>) =
+        m.attachments.iter().partition(|a| a.inline_cid.is_some());
+    let related = if inline.is_empty() {
+        body
+    } else {
+        let boundary = format!("=_riddle_rel_{stem}");
+        let mut parts = vec![body];
+        parts.extend(inline.iter().map(|a| attachment_part(a)));
+        multipart("related", &boundary, parts)
+    };
+    let top = if files.is_empty() {
+        related
+    } else {
+        let boundary = format!("=_riddle_mix_{stem}");
+        let mut parts = vec![related];
+        parts.extend(files.iter().map(|a| attachment_part(a)));
+        multipart("mixed", &boundary, parts)
+    };
+    s.push_str(&top.headers);
+    s.push_str("\r\n");
+    s.push_str(&top.body);
+    s
+}
+
+/// One MIME entity: its own headers (`Content-Type`, ...) and its body,
+/// both CRLF-terminated.
+struct Part {
+    headers: String,
+    body: String,
+}
+
+fn multipart(subtype: &str, boundary: &str, parts: Vec<Part>) -> Part {
+    let mut body = String::new();
+    for p in parts {
+        body.push_str(&format!("--{boundary}\r\n"));
+        body.push_str(&p.headers);
+        body.push_str("\r\n");
+        body.push_str(&p.body);
+        if !body.ends_with("\r\n") {
+            body.push_str("\r\n");
         }
     }
-    s
+    body.push_str(&format!("--{boundary}--\r\n"));
+    Part {
+        headers: format!("Content-Type: multipart/{subtype}; boundary=\"{boundary}\"\r\n"),
+        body,
+    }
+}
+
+fn text_part(mime: &str, text: &str) -> Part {
+    Part {
+        headers: format!(
+            "Content-Type: {mime}; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n"
+        ),
+        body: format!("{}\r\n", text.replace('\n', "\r\n")),
+    }
+}
+
+/// The body: `text/plain` alone, or `multipart/alternative` with the HTML.
+fn body_part(m: &crate::provider::OutgoingMessage, stem: &str) -> Part {
+    match &m.body_html {
+        Some(html) => multipart(
+            "alternative",
+            &format!("=_riddle_{stem}"),
+            vec![
+                text_part("text/plain", &m.body_text),
+                text_part("text/html", html),
+            ],
+        ),
+        None => text_part("text/plain", &m.body_text),
+    }
+}
+
+/// Base64 in lines of 76 characters (RFC 2045 §6.8).
+pub fn base64_lines(bytes: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 * 2 + 2);
+    for chunk in encoded.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// `filename="x.pdf"` for an ASCII name; RFC 2231 `filename*=UTF-8''...`
+/// for any other, with an encoded-word `name` on the Content-Type as the
+/// fallback older readers use.
+fn filename_params(filename: &str) -> (String, String) {
+    let safe: String = filename
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+        .collect();
+    if safe.is_ascii() {
+        let quoted = safe.replace('\\', "_").replace('"', "'");
+        (
+            format!("name=\"{quoted}\""),
+            format!("filename=\"{quoted}\""),
+        )
+    } else {
+        let mut pct = String::new();
+        for b in safe.as_bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
+                    pct.push(*b as char)
+                }
+                _ => pct.push_str(&format!("%{b:02X}")),
+            }
+        }
+        (
+            format!("name=\"{}\"", encode_header_word(&safe)),
+            format!("filename*=UTF-8''{pct}"),
+        )
+    }
+}
+
+fn attachment_part(a: &crate::provider::OutgoingAttachment) -> Part {
+    let (name, filename) = filename_params(&a.filename);
+    let mime = if a.mime_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        a.mime_type.trim()
+    };
+    let mut headers =
+        format!("Content-Type: {mime}; {name}\r\nContent-Transfer-Encoding: base64\r\n");
+    match &a.inline_cid {
+        Some(cid) => {
+            let cid = cid.trim_matches(|c| c == '<' || c == '>');
+            headers.push_str(&format!(
+                "Content-ID: <{cid}>\r\nContent-Disposition: inline; {filename}\r\n"
+            ));
+        }
+        None => headers.push_str(&format!("Content-Disposition: attachment; {filename}\r\n")),
+    }
+    Part {
+        headers,
+        body: base64_lines(&a.bytes),
+    }
+}
+
+/// Deterministic HTML to text, for the plain part of a composed message:
+/// block elements and `<br>` become line breaks, `<p>` and headings get a
+/// blank line, list items `- ` or `1. `, links `text <url>` (the URL alone
+/// when the text is the URL), blockquotes `> ` lines, inline emphasis plain,
+/// entities decoded, whitespace collapsed. In Rust so the CLI, the Director
+/// and the composer produce the same plain part from the same HTML.
+///
+/// Built on html5ever's tokenizer (the parser ammonia already brings in)
+/// rather than a hand-rolled tag stripper, so entities, quoted attributes
+/// and odd markup are the parser's problem, not ours.
+pub fn text_of_html(html: &str) -> String {
+    use html5ever::tokenizer::{
+        BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+    };
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct State {
+        out: String,
+        /// Pending link targets: the href of each open `<a>` and the text
+        /// seen inside it, innermost last.
+        links: Vec<(String, String)>,
+        /// Open lists: `None` for a bullet list, the next number for an
+        /// ordered one.
+        lists: Vec<Option<u32>>,
+        quote_depth: usize,
+        /// Content of these elements is not text (`<style>`, `<script>`).
+        skip_depth: usize,
+        /// Inside `<pre>`: whitespace is kept as written.
+        pre_depth: usize,
+    }
+
+    impl State {
+        fn at_line_start(&self) -> bool {
+            self.out.is_empty() || self.out.ends_with('\n')
+        }
+        fn newline(&mut self) {
+            if !self.at_line_start() {
+                self.out.push('\n');
+            }
+        }
+        /// A paragraph break: an empty line, or inside a quote an empty
+        /// quoted line (`>`) after quoted text. A `>` line left dangling
+        /// at the end of a quote is dropped when the text is finished.
+        fn blank_line(&mut self) {
+            self.newline();
+            if self.out.is_empty() {
+                return;
+            }
+            if self.quote_depth > 0 {
+                let marker = "> ".repeat(self.quote_depth).trim_end().to_string();
+                let last = self
+                    .out
+                    .trim_end_matches('\n')
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("");
+                if last.starts_with('>') && last != marker {
+                    self.out.push_str(&marker);
+                    self.out.push('\n');
+                }
+            } else if !self.out.ends_with("\n\n") {
+                self.out.push('\n');
+            }
+        }
+        fn prefix(&mut self) {
+            if self.at_line_start() && self.quote_depth > 0 {
+                for _ in 0..self.quote_depth {
+                    self.out.push_str("> ");
+                }
+            }
+        }
+        fn text(&mut self, s: &str) {
+            if self.skip_depth > 0 {
+                return;
+            }
+            if self.pre_depth > 0 {
+                for line in s.split_inclusive('\n') {
+                    self.prefix();
+                    self.out.push_str(line);
+                }
+            } else {
+                // Collapse runs of whitespace; drop leading space at a line start.
+                let mut last_space = self.at_line_start() || self.out.ends_with(' ');
+                for c in s.chars() {
+                    if c.is_whitespace() {
+                        if !last_space {
+                            self.out.push(' ');
+                            last_space = true;
+                        }
+                    } else {
+                        self.prefix();
+                        self.out.push(c);
+                        last_space = false;
+                    }
+                }
+            }
+            if let Some((_, text)) = self.links.last_mut() {
+                text.push_str(s);
+            }
+        }
+    }
+
+    struct Sink(RefCell<State>);
+
+    impl TokenSink for Sink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+            let mut st = self.0.borrow_mut();
+            match token {
+                Token::CharacterTokens(s) => st.text(&s),
+                Token::TagToken(tag) => {
+                    let name: &str = &tag.name;
+                    let start = tag.kind == TagKind::StartTag;
+                    match name {
+                        "script" | "style" | "head" | "title" | "template" => {
+                            if start {
+                                st.skip_depth += 1;
+                            } else {
+                                st.skip_depth = st.skip_depth.saturating_sub(1);
+                            }
+                        }
+                        "br" => {
+                            if start {
+                                st.out.push('\n');
+                            }
+                        }
+                        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => st.blank_line(),
+                        "div" | "tr" | "table" | "section" | "article" | "header" | "footer"
+                        | "hr" => {
+                            st.newline();
+                            if name == "hr" && start {
+                                st.prefix();
+                                st.out.push_str("----------\n");
+                            }
+                        }
+                        "td" | "th" => {
+                            if !start && !st.at_line_start() {
+                                st.out.push(' ');
+                            }
+                        }
+                        "pre" => {
+                            st.newline();
+                            if start {
+                                st.pre_depth += 1;
+                            } else {
+                                st.pre_depth = st.pre_depth.saturating_sub(1);
+                            }
+                        }
+                        "ul" | "ol" => {
+                            st.newline();
+                            if start {
+                                if st.lists.is_empty() {
+                                    st.blank_line();
+                                }
+                                let ordered = name == "ol";
+                                st.lists.push(if ordered { Some(1) } else { None });
+                            } else {
+                                st.lists.pop();
+                                if st.lists.is_empty() {
+                                    st.blank_line();
+                                }
+                            }
+                        }
+                        "li" => {
+                            st.newline();
+                            if start {
+                                st.prefix();
+                                let depth = st.lists.len().saturating_sub(1);
+                                for _ in 0..depth {
+                                    st.out.push_str("  ");
+                                }
+                                match st.lists.last_mut() {
+                                    Some(Some(n)) => {
+                                        let s = format!("{n}. ");
+                                        *n += 1;
+                                        st.out.push_str(&s);
+                                    }
+                                    _ => st.out.push_str("- "),
+                                }
+                            }
+                        }
+                        "blockquote" => {
+                            st.newline();
+                            if start {
+                                st.quote_depth += 1;
+                            } else {
+                                st.quote_depth = st.quote_depth.saturating_sub(1);
+                                st.blank_line();
+                            }
+                        }
+                        "a" => {
+                            if start {
+                                let href = tag
+                                    .attrs
+                                    .iter()
+                                    .find(|a| &*a.name.local == "href")
+                                    .map(|a| a.value.trim().to_string())
+                                    .unwrap_or_default();
+                                st.links.push((href, String::new()));
+                            } else if let Some((href, text)) = st.links.pop() {
+                                let shown = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                                let lower = href.to_ascii_lowercase();
+                                let is_link = lower.starts_with("http://")
+                                    || lower.starts_with("https://")
+                                    || lower.starts_with("mailto:");
+                                let same = shown == href
+                                    || shown == lower
+                                    || href.strip_prefix("mailto:") == Some(shown.as_str());
+                                if is_link && !same && !shown.is_empty() {
+                                    let suffix = format!(" <{href}>");
+                                    st.text(&suffix);
+                                }
+                            }
+                        }
+                        "img" if start => {
+                            if let Some(alt) = tag
+                                .attrs
+                                .iter()
+                                .find(|a| &*a.name.local == "alt")
+                                .map(|a| a.value.trim().to_string())
+                                .filter(|a| !a.is_empty())
+                            {
+                                let shown = format!("[{alt}]");
+                                st.text(&shown);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            TokenSinkResult::Continue
+        }
+    }
+
+    let tokenizer = Tokenizer::new(
+        Sink(RefCell::new(State::default())),
+        TokenizerOpts::default(),
+    );
+    let queue = BufferQueue::default();
+    queue.push_back(html.into());
+    let _ = tokenizer.feed(&queue);
+    tokenizer.end();
+    let out = tokenizer.sink.0.into_inner().out;
+    // Trim trailing spaces on each line and the ends of the text; a `>`
+    // line not followed by quoted text is a quote's trailing break.
+    let trimmed: Vec<&str> = out.lines().map(|l| l.trim_end()).collect();
+    let mut lines: Vec<&str> = Vec::with_capacity(trimmed.len());
+    for (i, l) in trimmed.iter().enumerate() {
+        let marker_only = !l.is_empty() && l.chars().all(|c| c == '>' || c == ' ');
+        if marker_only && !trimmed.get(i + 1).is_some_and(|n| n.starts_with('>')) {
+            continue;
+        }
+        lines.push(l);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let mut text = lines.join("\n");
+    // At most one blank line between blocks, whatever the markup did.
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    text.trim_start_matches('\n').to_string()
+}
+
+/// Text to HTML, for a draft given only words (the Director, the CLI):
+/// escaped, paragraphs on blank lines, `<br>` on single ones.
+pub fn html_of_text(text: &str) -> String {
+    let mut out = String::new();
+    for para in text.replace("\r\n", "\n").split("\n\n") {
+        let para = para.trim_matches('\n');
+        if para.trim().is_empty() {
+            continue;
+        }
+        out.push_str("<p>");
+        let lines: Vec<String> = para.split('\n').map(escape_html).collect();
+        out.push_str(&lines.join("<br>"));
+        out.push_str("</p>");
+    }
+    out
+}
+
+/// Escape text for an HTML body or attribute.
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A fresh RFC 5322 Message-ID under the sender's domain.
@@ -349,6 +784,32 @@ mod tests {
     }
 
     #[test]
+    fn html_becomes_readable_text_with_paragraphs_lists_links_and_quotes() {
+        let html = r#"<html><head><style>p{color:red}</style><title>t</title></head><body>
+            <p>Hello&nbsp;<b>there</b>, &amp; welcome &lt;3</p>
+            <div>line one<br>line two</div>
+            <ul><li>first</li><li>second <i>item</i></li></ul>
+            <ol><li>one</li><li>two</li></ol>
+            <p>Read <a href="https://example.com/doc">the doc</a> or <a href="https://example.com/">https://example.com/</a> or <a href="mailto:a@b.example">a@b.example</a>.</p>
+            <blockquote><p>quoted words</p><p>more</p></blockquote>
+            <p>after   lots    of   space</p><script>alert(1)</script></body></html>"#;
+        let text = text_of_html(html);
+        assert_eq!(
+            text,
+            "Hello there, & welcome <3\n\nline one\nline two\n\n- first\n- second item\n\n1. one\n2. two\n\nRead the doc <https://example.com/doc> or https://example.com/ or a@b.example.\n\n> quoted words\n>\n> more\n\nafter lots of space"
+        );
+    }
+
+    #[test]
+    fn text_becomes_paragraphs_with_breaks_and_is_escaped() {
+        assert_eq!(
+            html_of_text("a < b\nsecond\n\nthird & last\n"),
+            "<p>a &lt; b<br>second</p><p>third &amp; last</p>"
+        );
+        assert_eq!(text_of_html(&html_of_text("x\ny\n\nz")), "x\ny\n\nz");
+    }
+
+    #[test]
     fn an_outgoing_message_becomes_a_well_formed_rfc822_text() {
         let m = crate::provider::OutgoingMessage {
             from: Address::new("me@example.com", Some("Matt")),
@@ -363,5 +824,89 @@ mod tests {
         assert!(raw.contains("Subject: =?UTF-8?B?"));
         assert!(raw.contains("In-Reply-To: <abc@example.com>"));
         assert!(raw.ends_with("hello\r\nworld\r\n"));
+    }
+
+    fn with_parts(attachments: Vec<crate::provider::OutgoingAttachment>) -> String {
+        let m = crate::provider::OutgoingMessage {
+            from: Address::new("me@example.com", Some("Matt")),
+            to: vec![Address::new("you@example.com", None)],
+            subject: "Files".into(),
+            body_text: "see attached".into(),
+            body_html: Some("<p>see <img src=\"cid:logo@riddle\"> attached</p>".into()),
+            attachments,
+            ..Default::default()
+        };
+        build_rfc822(&m, "<id@example.com>", chrono::Utc::now())
+    }
+
+    #[test]
+    fn an_inline_image_is_sent_as_a_related_part_referenced_by_cid() {
+        let raw = with_parts(vec![crate::provider::OutgoingAttachment {
+            filename: "logo.png".into(),
+            mime_type: "image/png".into(),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            inline_cid: Some("logo@riddle".into()),
+        }]);
+        assert!(
+            raw.contains(
+                "Content-Type: multipart/related; boundary=\"=_riddle_rel_id_example.com\""
+            ),
+            "{raw}"
+        );
+        assert!(
+            !raw.contains("multipart/mixed"),
+            "no files, no mixed: {raw}"
+        );
+        assert!(raw.contains("Content-Type: multipart/alternative"));
+        assert!(raw.contains("Content-ID: <logo@riddle>"), "{raw}");
+        assert!(raw.contains("Content-Disposition: inline; filename=\"logo.png\""));
+        assert!(raw.contains("cid:logo@riddle"), "the HTML references it");
+        // The related part wraps the alternative: the alternative's closing
+        // boundary comes before the inline part.
+        let alt_end = raw.find("--=_riddle_id_example.com--").unwrap();
+        let inline_at = raw.find("Content-ID:").unwrap();
+        assert!(alt_end < inline_at, "{raw}");
+        assert!(raw.ends_with("--=_riddle_rel_id_example.com--\r\n"));
+    }
+
+    #[test]
+    fn a_mixed_message_carries_the_body_then_base64_files_in_76_column_lines() {
+        let bytes: Vec<u8> = (0..200u8).collect();
+        let raw = with_parts(vec![
+            crate::provider::OutgoingAttachment {
+                filename: "report.pdf".into(),
+                mime_type: "application/pdf".into(),
+                bytes: bytes.clone(),
+                inline_cid: None,
+            },
+            crate::provider::OutgoingAttachment {
+                filename: "résumé \"final\".pdf".into(),
+                mime_type: "application/pdf".into(),
+                bytes: b"%PDF".to_vec(),
+                inline_cid: None,
+            },
+        ]);
+        assert!(
+            raw.contains("Content-Type: multipart/mixed; boundary=\"=_riddle_mix_id_example.com\""),
+            "{raw}"
+        );
+        assert!(!raw.contains("multipart/related"), "no inline parts: {raw}");
+        assert!(raw.contains("Content-Type: application/pdf; name=\"report.pdf\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"report.pdf\""), "{raw}");
+        assert!(
+            raw.contains("filename*=UTF-8''r%C3%A9sum%C3%A9%20%22final%22.pdf"),
+            "{raw}"
+        );
+        assert!(raw.contains("name=\"=?UTF-8?B?"), "{raw}");
+        let encoded = base64_lines(&bytes);
+        let lines: Vec<&str> = encoded.lines().collect();
+        assert_eq!(lines.len(), 4, "200 bytes → 268 base64 chars → 4 lines");
+        assert!(lines[..3].iter().all(|l| l.len() == 76), "{lines:?}");
+        assert!(raw.contains(&encoded));
+        // Order: the body first, the files after, boundaries closed.
+        let body_at = raw.find("see attached").unwrap();
+        let file_at = raw.find("report.pdf").unwrap();
+        assert!(body_at < file_at);
+        assert_eq!(raw.matches("--=_riddle_mix_id_example.com\r\n").count(), 3);
+        assert!(raw.ends_with("--=_riddle_mix_id_example.com--\r\n"));
     }
 }

@@ -20,7 +20,7 @@
 //! a to-do; `personally_relevant` told them apart where cadence could not.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
-use riddle_core::{Cadence, DigId, Person, PersonId, ThreadId, UserProfile};
+use riddle_core::{Cadence, DigId, Person, PersonId, Recipient, ThreadId, UserProfile};
 use riddle_errors::Result;
 use riddle_observability::{rdebug, rinfo, Category};
 use riddle_store::{repo, Store};
@@ -94,7 +94,12 @@ pub fn cadence_of(arrivals: &[DateTime<Utc>], timezone: Option<&str>) -> Option<
     }
     let mut gaps: Vec<i64> = days.windows(2).map(|w| (w[1] - w[0]).num_days()).collect();
     gaps.sort();
+    // Fewer than seven days of mail with a day between each: daily so far.
+    // A run of six consecutive days read as Irregular because no arm
+    // matched a one-day gap (seen on 3 Nov 2026, when a week of reminders
+    // straddled the end of daylight saving and two fell on one local day).
     Some(match gaps[gaps.len() / 2] {
+        0..=1 => Cadence::Daily,
         2..=4 => Cadence::EveryFewDays,
         5..=9 => Cadence::Weekly,
         25..=35 => Cadence::Monthly,
@@ -401,6 +406,129 @@ pub fn lookup(index: &Store, email: &str) -> Result<Option<Person>> {
     repo::people::by_email(index, email)
 }
 
+/// Rank People for a To/Cc/Bcc field and the Director's `find_people`
+/// (`docs/DAILY_DRIVER_PLAN.md` §7): people the user has written to first,
+/// then relationship strength, then how often the user wrote to them, then
+/// the latest contact. Automated senders
+/// and mailing lists sink below everyone else but stay (the user may mean
+/// one). Addresses in `exclude` (the account's own and its aliases) are
+/// left out. Deterministic, no model: the gloss is built from the counts
+/// and the warning from authentication failures and spam verdicts People
+/// already keeps. A person with several addresses is offered at the one
+/// that matches `q`, else their first.
+pub fn rank_recipients(
+    people: &[Person],
+    q: &str,
+    exclude: &[String],
+    now: DateTime<Utc>,
+    limit: usize,
+) -> Vec<Recipient> {
+    let q = q.trim().to_lowercase();
+    let excluded = |e: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(e));
+    let mut rows: Vec<(&Person, String)> = people
+        .iter()
+        .filter_map(|p| {
+            let emails: Vec<&String> = p.emails.iter().filter(|e| !excluded(e)).collect();
+            let email = emails
+                .iter()
+                .find(|e| !q.is_empty() && e.to_lowercase().contains(&q))
+                .or(emails.first())
+                .map(|e| e.to_lowercase())?;
+            Some((p, email))
+        })
+        .collect();
+    rows.sort_by(|(a, ea), (b, eb)| {
+        let sink = |p: &Person| p.automated || p.mailing_list;
+        // Someone the user has written to outranks any sender who only
+        // writes: forty newsletters score more strength than three replies.
+        sink(a)
+            .cmp(&sink(b))
+            .then((b.messages_to > 0).cmp(&(a.messages_to > 0)))
+            .then(
+                b.relationship_strength
+                    .partial_cmp(&a.relationship_strength)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(b.messages_to.cmp(&a.messages_to))
+            .then(b.last_contact_at.cmp(&a.last_contact_at))
+            .then(ea.cmp(eb))
+    });
+    rows.into_iter()
+        .take(limit)
+        .map(|(p, email)| Recipient {
+            email,
+            name: p.name.clone(),
+            gloss: recipient_gloss(p, now),
+            warning: recipient_warning(p),
+        })
+        .collect()
+}
+
+/// "wrote to them 3 times, last 2 days ago", "never written to; writes to
+/// you weekly", "automated sender".
+fn recipient_gloss(p: &Person, now: DateTime<Utc>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if p.mailing_list {
+        parts.push("mailing list".into());
+    } else if p.automated {
+        parts.push("automated sender".into());
+    }
+    if p.messages_to == 0 {
+        parts.push("never written to".into());
+        if let Some(c) = p.cadence {
+            parts.push(format!("writes to you {}", c.as_str().replace('_', " ")));
+        }
+    } else {
+        let times = if p.messages_to == 1 {
+            "once".to_string()
+        } else {
+            format!("{} times", p.messages_to)
+        };
+        match p.last_contact_at {
+            Some(t) => parts.push(format!("wrote to them {times}, last {}", ago(now, t))),
+            None => parts.push(format!("wrote to them {times}")),
+        }
+    }
+    parts.join("; ")
+}
+
+fn ago(now: DateTime<Utc>, t: DateTime<Utc>) -> String {
+    let days = (now - t).num_days().max(0);
+    match days {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        2..=13 => format!("{days} days ago"),
+        14..=60 => format!("{} weeks ago", days / 7),
+        61..=365 => format!("{} months ago", (days / 30).max(2)),
+        _ => "over a year ago".into(),
+    }
+}
+
+/// A sender seen failing authentication or marked spam is still offered,
+/// with the reason; the user may be writing to tell them.
+fn recipient_warning(p: &Person) -> Option<String> {
+    let mut reasons: Vec<String> = Vec::new();
+    if p.auth_failures > 0 {
+        reasons.push(format!(
+            "failed authentication {} time{}",
+            p.auth_failures,
+            if p.auth_failures == 1 { "" } else { "s" }
+        ));
+    }
+    if p.spam_verdicts > 0 {
+        reasons.push(format!(
+            "marked as spam {} time{}",
+            p.spam_verdicts,
+            if p.spam_verdicts == 1 { "" } else { "s" }
+        ));
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(format!("This sender has {}", reasons.join(" and ")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +643,75 @@ mod tests {
                 .unwrap();
             assert_eq!(single, *p, "{}", p.emails[0]);
         }
+    }
+
+    #[test]
+    fn suggestions_rank_people_you_reply_to_above_senders_who_only_write() {
+        let now = Utc::now();
+        let mut colleague = Person::blank("priya@example.com", now);
+        colleague.name = Some("Priya Natarajan".into());
+        colleague.messages_to = 3;
+        colleague.messages_from = 5;
+        colleague.replied_to_by_user = true;
+        colleague.last_contact_at = Some(now - Duration::days(2));
+        colleague.relationship_strength =
+            relationship_strength(3, 5, true, colleague.last_contact_at, false, now);
+        let mut stranger = Person::blank("priyanka@elsewhere.example", now);
+        stranger.messages_from = 40;
+        stranger.last_contact_at = Some(now);
+        stranger.cadence = Some(Cadence::Weekly);
+        stranger.relationship_strength =
+            relationship_strength(0, 40, false, stranger.last_contact_at, false, now);
+        let mut list = Person::blank("priya-list@lists.example", now);
+        list.messages_to = 10;
+        list.messages_from = 400;
+        list.mailing_list = true;
+        list.automated = true;
+        list.relationship_strength = relationship_strength(10, 400, true, Some(now), true, now);
+        let mut phisher = Person::blank("priya@micros0ft-support.example", now);
+        phisher.messages_from = 2;
+        phisher.auth_failures = 2;
+        phisher.relationship_strength = relationship_strength(0, 2, false, Some(now), false, now);
+        let mut me = Person::blank("matt+priya@example.com", now);
+        me.messages_to = 99;
+        me.relationship_strength = 1.0;
+        let people = vec![
+            list.clone(),
+            stranger.clone(),
+            phisher.clone(),
+            me,
+            colleague.clone(),
+        ];
+        let got = rank_recipients(
+            &people,
+            "priya",
+            &["matt+priya@example.com".to_string()],
+            now,
+            8,
+        );
+        let emails: Vec<&str> = got.iter().map(|r| r.email.as_str()).collect();
+        assert_eq!(
+            emails,
+            [
+                "priya@example.com",
+                "priyanka@elsewhere.example",
+                "priya@micros0ft-support.example",
+                "priya-list@lists.example",
+            ],
+            "replied-to first, one-way senders after, the list last, never the user"
+        );
+        assert_eq!(got[0].name.as_deref(), Some("Priya Natarajan"));
+        assert_eq!(got[0].gloss, "wrote to them 3 times, last 2 days ago");
+        assert_eq!(got[0].warning, None);
+        assert_eq!(got[1].gloss, "never written to; writes to you weekly");
+        assert_eq!(
+            got[2].warning.as_deref(),
+            Some("This sender has failed authentication 2 times")
+        );
+        assert!(got[3]
+            .gloss
+            .starts_with("mailing list; wrote to them 10 times"));
+        assert_eq!(rank_recipients(&people, "priya", &[], now, 2).len(), 2);
     }
 
     #[test]

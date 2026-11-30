@@ -322,6 +322,8 @@ mod tests {
                 disabled: false,
                 history_days: None,
                 mailbox: None,
+                aliases: vec![],
+                signature: None,
             };
             let fx = FixtureProvider::new(
                 dig.id.clone(),

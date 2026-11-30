@@ -23,8 +23,10 @@ import type { DecisionPreview } from '@/bindings/DecisionPreview'
 import type { Dig } from '@/bindings/Dig'
 import type { DigGroup } from '@/bindings/DigGroup'
 import type { Draft } from '@/bindings/Draft'
+import type { Recipient } from '@/bindings/Recipient'
 import type { Expedition } from '@/bindings/Expedition'
 import type { Explanation } from '@/bindings/Explanation'
+import type { FetchedAttachment } from '@/bindings/FetchedAttachment'
 import type { Find } from '@/bindings/Find'
 import type { FindStatus } from '@/bindings/FindStatus'
 import type { FindType } from '@/bindings/FindType'
@@ -54,6 +56,7 @@ import type {
   DevInfo,
   DiagnosticsBundle,
   DirectorSendResult,
+  Invite,
   LogLine,
   MessageFilter,
   ProbeResult,
@@ -127,6 +130,17 @@ export const listMessages = (args: { digId?: string | null; filter: MessageFilte
 export const getMessage = (digId: string, messageId: string) => call<Message>('get_message', { digId, messageId })
 export const getThread = (digId: string, threadId: string) => call<Thread>('get_thread', { digId, threadId })
 export const explain = (digId: string, messageId: string) => call<Explanation>('explain', { digId, messageId })
+/** One attachment's bytes into the cache (Gmail on a miss) and where they are; `cached` says the second open read no provider. */
+export const fetchAttachment = (digId: string, messageId: string, attachmentId: string) => call<FetchedAttachment>('fetch_attachment', { digId, messageId, attachmentId })
+/** Every `cid:` part of a message as a data: URI, by content id (an HTML part comes as text/plain). */
+export const inlineImages = (digId: string, messageId: string) => call<Record<string, string>>('inline_images', { digId, messageId })
+// The shell's file commands: each takes a `path` from `fetchAttachment` and refuses anything outside the attachment cache.
+export const openAttachment = (path: string) => call<void>('open_attachment', { path })
+export const quickLook = (path: string) => call<void>('quick_look', { path })
+export const saveAttachment = (path: string, to: string) => call<string>('save_attachment', { path, to })
+export const saveAttachments = (items: { path: string; filename: string }[], dir: string) => call<string[]>('save_attachments', { items, dir })
+/** A cached raster image as a data: URI for the chip's thumbnail; `invalid` for anything else. */
+export const attachmentPreview = (path: string, mimeType: string) => call<string>('attachment_preview', { path, mimeType })
 /** Today's rules run over the message without saving: the would-be decision beside the stored one, and a one-sentence diff. */
 export const decidePreview = (digId: string, messageId: string) => call<DecisionPreview>('decide_preview', { digId, messageId })
 /** The Priority inbox: what `settings.priorityInbox` chooses, OR-combined; the backend reads the settings itself. */
@@ -195,7 +209,15 @@ export const directorRetry = (conversationId: string) => call<DirectorSendResult
 export const listExpeditions = () => call<Expedition[]>('list_expeditions')
 export const getExpedition = (expeditionId: string) => call<Expedition>('get_expedition', { expeditionId })
 
-export const listDrafts = (digId: string) => call<Draft[]>('list_drafts', { digId })
+/** Drafts, newest first; scheduled ones (the Outbox) are left out unless asked for. */
+export const listDrafts = (digId?: string | null, includeScheduled = false) => call<Draft[]>('list_drafts', { digId: digId ?? null, includeScheduled })
+export const getDraft = (digId: string, draftId: string) => call<Draft>('get_draft', { digId, draftId })
+/** The Outbox: drafts with `sendAt` set, across accounts, soonest first. */
+export const listScheduled = () => call<Draft[]>('list_scheduled')
+/** The invitation in a message's `text/calendar` part, parsed in Rust; null when the message carries none. */
+export const parseInvite = (digId: string, messageId: string) => call<Invite | null>('parse_invite', { digId, messageId })
+/** To/Cc/Bcc suggestions over People, ranked in Rust; `digId` scopes to one account's correspondents. */
+export const suggestRecipients = (q: string, digId?: string | null, limit = 8) => call<Recipient[]>('suggest_recipients', { q, digId: digId ?? null, limit })
 
 export const getSettings = () => call<Settings>('get_settings')
 export const getUserProfile = () => call<UserProfile>('get_user_profile')
@@ -246,6 +268,9 @@ export const qk = {
   message: (digId: string, messageId: string) => ['message', digId, messageId] as const,
   thread: (digId: string, threadId: string) => ['thread', digId, threadId] as const,
   explain: (digId: string, messageId: string) => ['explain', digId, messageId] as const,
+  inlineImages: (digId: string, messageId: string) => ['inline_images', digId, messageId] as const,
+  /** Where a fetched attachment's bytes are; the chips and Save all share it. */
+  attachment: (digId: string, messageId: string, attachmentId: string) => ['attachment', digId, messageId, attachmentId] as const,
   search: (query: string, digId: string | null) => ['search', query, digId] as const,
   finds: ['finds'] as const,
   find: (id: string) => ['find', id] as const,
@@ -271,7 +296,14 @@ export const qk = {
   suggestions: ['suggestions'] as const,
   expeditions: ['expeditions'] as const,
   expedition: (id: string) => ['expedition', id] as const,
+  /** Every drafts list, for an Action that may touch any account's (a send, an undo). */
+  allDrafts: ['drafts'] as const,
   drafts: (digId: string) => ['drafts', digId] as const,
+  /** Under `drafts`, so a draft Action's invalidation refreshes the Outbox too. */
+  scheduled: ['drafts', 'scheduled'] as const,
+  draft: (digId: string, draftId: string) => ['draft', digId, draftId] as const,
+  invite: (digId: string, messageId: string) => ['invite', digId, messageId] as const,
+  recipients: (digId: string | null, q: string) => ['recipients', digId, q] as const,
   settings: ['settings'] as const,
   profile: ['profile'] as const,
   privacy: (digId: string | null) => ['privacy', digId] as const,

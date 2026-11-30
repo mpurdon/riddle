@@ -15,6 +15,7 @@ import { buildState, type MockState } from './state'
 import { invokeAction, listActions } from './actions'
 import { directorSend, directorRetry } from './director'
 import * as q from './queries'
+import { getDraft, suggestRecipients } from './compose'
 
 let state: MockState = buildState()
 
@@ -45,6 +46,29 @@ export function registerMocks(): void {
   mock('get_message', (a) => q.getMessage(state, str(a, 'digId'), str(a, 'messageId')))
   mock('get_thread', (a) => q.getThread(state, str(a, 'digId'), str(a, 'threadId')))
   mock('explain', (a) => q.explain(state, str(a, 'digId'), str(a, 'messageId')))
+  // Attachments: the two reads, and doubles for the shell's file commands that only record what they were asked.
+  mock('fetch_attachment', async (a) => {
+    const f = q.fetchAttachment(state, str(a, 'digId'), str(a, 'messageId'), str(a, 'attachmentId'))
+    if (!f.cached) await new Promise((r) => setTimeout(r, 300))
+    return f
+  })
+  mock('inline_images', (a) => q.inlineImages(state, str(a, 'digId'), str(a, 'messageId')))
+  mock('open_attachment', (a) => void state.attachmentOpens.push(str(a, 'path')))
+  mock('reveal_attachment', () => undefined)
+  mock('quick_look', (a) => void state.quickLooks.push(str(a, 'path')))
+  mock('save_attachment', (a) => {
+    state.attachmentSaves.push({ path: str(a, 'path'), to: str(a, 'to') })
+    return str(a, 'to')
+  })
+  mock('save_attachments', (a) => {
+    const items = (a.items ?? []) as { path: string; filename: string }[]
+    return items.map((i) => {
+      const to = `${str(a, 'dir')}/${i.filename}`
+      state.attachmentSaves.push({ path: i.path, to })
+      return to
+    })
+  })
+  mock('attachment_preview', () => q.MOCK_PNG)
   mock('decide_preview', (a) => q.decidePreview(state, str(a, 'digId'), str(a, 'messageId')))
   mock('search', (a) => q.search(state, { query: str(a, 'query'), digId: opt(a, 'digId') as string | null, page: a.page as PageRequest, shadowOnly: !!a.shadowOnly }))
   mock('priority_inbox', (a) => q.priorityInbox(state, { digId: opt(a, 'digId') as string | null, page: a.page as PageRequest }))
@@ -122,7 +146,12 @@ export function registerMocks(): void {
     if (!e) throw { kind: 'not_found', message: 'Expedition not found', detail: null }
     return e
   })
-  mock('list_drafts', (a) => state.drafts.filter((d) => d.digId === a.digId))
+  // Drafts: the Outbox (scheduled) is its own list, left out of the plain one unless asked for.
+  mock('list_drafts', (a) => state.drafts.filter((d) => (!a.digId || d.digId === a.digId) && (a.includeScheduled || !d.sendAt)))
+  mock('list_scheduled', () => state.drafts.filter((d) => d.sendAt).sort((x, y) => x.sendAt!.localeCompare(y.sendAt!)))
+  mock('get_draft', (a) => getDraft(state, str(a, 'digId'), str(a, 'draftId')))
+  mock('parse_invite', (a) => q.parseInvite(state, str(a, 'digId'), str(a, 'messageId')))
+  mock('suggest_recipients', (a) => suggestRecipients(state, str(a, 'q'), opt(a, 'digId') as string | null, (opt(a, 'limit') as number | null) ?? 8))
   mock('get_settings', () => state.settings)
   mock('get_user_profile', () => state.profile)
   mock('privacy_statement', (a) => q.privacyStatement(state, opt(a, 'digId') as string | null))

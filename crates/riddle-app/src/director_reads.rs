@@ -319,6 +319,58 @@ impl DirectorReads for AppReads {
             })).collect::<Vec<_>>(),
         }))
     }
+    async fn find_people(&self, scope: &ReadScope, args: Value) -> Result<Value> {
+        let mut args = Self::with_scope(scope, args);
+        if args.get("limit").is_none() {
+            args["limit"] = json!(8);
+        }
+        dispatch::call(&self.0, "suggest_recipients", args).await
+    }
+    async fn list_drafts(&self, scope: &ReadScope, args: Value) -> Result<Value> {
+        let v = dispatch::call(&self.0, "list_drafts", Self::with_scope(scope, args)).await?;
+        Ok(Self::without_html(v))
+    }
+    async fn get_draft(&self, scope: &ReadScope, dig_id: &DigId, draft_id: &str) -> Result<Value> {
+        if !scope.dig_ids.is_empty() && !scope.dig_ids.contains(dig_id) {
+            return Err(RiddleError::policy_denied(
+                "that account is not in this conversation's scope",
+            ));
+        }
+        Ok(Self::without_html(serde_json::to_value(
+            self.0.get_draft(dig_id, draft_id)?,
+        )?))
+    }
+    async fn list_scheduled(&self, scope: &ReadScope, _args: Value) -> Result<Value> {
+        let mut v = dispatch::call(&self.0, "list_scheduled", json!({})).await?;
+        if !scope.dig_ids.is_empty() {
+            if let Some(a) = v.as_array_mut() {
+                a.retain(|d| {
+                    d.get("digId")
+                        .and_then(|x| x.as_str())
+                        .is_some_and(|x| scope.dig_ids.iter().any(|s| s.as_str() == x))
+                });
+            }
+        }
+        Ok(Self::without_html(v))
+    }
+}
+
+/// The composer reads (`docs/DAILY_DRIVER_PLAN.md` §11). `find_people` is
+/// the composer's autocomplete ranking, so the Director addresses the
+/// same person the user would pick; the draft reads return text, never
+/// HTML, like `get_message`.
+impl AppReads {
+    fn without_html(mut v: Value) -> Value {
+        for d in rows_mut(&mut v) {
+            if let Some(o) = d.as_object_mut() {
+                o.remove("bodyHtml");
+            }
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("bodyHtml");
+        }
+        v
+    }
 }
 
 /// The rows of a page (`items`) or a bare list.

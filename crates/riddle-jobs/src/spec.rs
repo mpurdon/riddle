@@ -20,6 +20,8 @@ pub struct JobSpec {
     /// Overrides `JobKind::default_priority`.
     pub priority: Option<Priority>,
     pub cancellable: bool,
+    /// Held in the queue until this time (`Job::due_at`).
+    pub due_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl JobSpec {
@@ -31,7 +33,12 @@ impl JobSpec {
             payload: Value::Null,
             priority: None,
             cancellable: true,
+            due_at: None,
         }
+    }
+    pub fn due_at(mut self, at: chrono::DateTime<chrono::Utc>) -> Self {
+        self.due_at = Some(at);
+        self
     }
     pub fn dig(mut self, dig: DigId) -> Self {
         self.dig_id = Some(dig);
@@ -129,7 +136,8 @@ pub fn resource_class(kind: JobKind) -> ResourceClass {
         | JobKind::CatchUp
         | JobKind::IncrementalSync
         | JobKind::HistoryBackfill
-        | JobKind::Projection => ResourceClass::Provider,
+        | JobKind::Projection
+        | JobKind::SendScheduled => ResourceClass::Provider,
         JobKind::Sift
         | JobKind::HistoricalSift
         | JobKind::SignalBackfill

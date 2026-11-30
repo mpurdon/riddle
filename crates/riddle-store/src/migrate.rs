@@ -58,6 +58,11 @@ const DIG: &[Migration] = &[
         name: "outbox_message",
         sql: include_str!("../migrations/dig/0009_outbox_message.sql"),
     },
+    Migration {
+        version: 10,
+        name: "attachment_cache",
+        sql: include_str!("../migrations/dig/0010_attachment_cache.sql"),
+    },
 ];
 const INDEX: &[Migration] = &[
     Migration {

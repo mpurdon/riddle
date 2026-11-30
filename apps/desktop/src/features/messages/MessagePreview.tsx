@@ -31,6 +31,7 @@ import { AttachmentChips } from '@/components/AttachmentChips'
 import { AuthChip, DispositionChip, ExplanationCard, FollowUpMenu, StrataChips } from '@/components/Bits'
 import { senderOf } from '@/components/ThreadRow'
 import { labelName } from './labels'
+import { useMarkReadOnOpen } from './markRead'
 import { Resizable } from '@/components/Resizable'
 
 /** The element `w` scrolls to when the pane is visible. */
@@ -90,6 +91,8 @@ export function MessagePreview({
   const verdict = own?.disposition ?? row.disposition
   const proposed = own ? own.shadow : row.shadow
   const isContamination = verdict?.kind === 'contamination'
+  // Previewing counts as opening: the dwell starts once this row's body is up and its verdict known; never on a review list.
+  useMarkReadOnOpen({ digId: row.digId, id: row.id, labels: row.labels, disposition: verdict ?? null }, !!m && !msg.isPlaceholderData && m.id === row.id && !ex.isPending, !!verdictFirst)
   const why = (
     <div id={PREVIEW_WHY_ID} className={cx(ex.isPlaceholderData && 'opacity-50')}>
       {ex.data ? (
@@ -104,8 +107,8 @@ export function MessagePreview({
   const body = (
     <div className={cx(msg.isPlaceholderData && 'opacity-50')}>
       {msg.error ? <ErrorCard error={msg.error} compact onRetry={() => msg.refetch()} /> : null}
-      {m ? <MessageBody key={m.id} html={m.bodyHtml} text={m.bodyText} maxHeight={520} /> : msg.isPending ? <div className="text-xs text-clay">Loading…</div> : null}
-      {m ? <AttachmentChips attachments={m.attachments} className="mt-2" /> : null}
+      {m ? <MessageBody key={m.id} html={m.bodyHtml} text={m.bodyText} digId={m.digId} messageId={m.id} maxHeight={520} /> : msg.isPending ? <div className="text-xs text-clay">Loading…</div> : null}
+      {m ? <AttachmentChips key={`${m.id}-attachments`} attachments={m.attachments} digId={m.digId} messageId={m.id} className="mt-2" disposition={verdict ?? null} reason={own?.reason ?? null} /> : null}
     </div>
   )
   return (

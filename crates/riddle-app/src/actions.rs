@@ -1318,7 +1318,7 @@ pub(crate) struct SentBack {
     /// `{ digId, messageId, prior }` per message, the prior classification whole.
     pub(crate) restored: Vec<Value>,
     /// Open Finds closed as Superseded because their message was a Find.
-    finds: Vec<FindId>,
+    pub(crate) finds: Vec<FindId>,
 }
 
 impl SentBack {
@@ -1376,6 +1376,17 @@ pub(crate) fn send_back_to_sift(
     services: &Services,
     items: impl Iterator<Item = (DigId, MessageId)>,
 ) -> Result<SentBack> {
+    send_back_to_sift_with(services, items, false)
+}
+
+/// `send_back_to_sift`, retiring the user's own decisions too when
+/// `retire_user_decisions`: "Not spam" on a message the user reported as
+/// spam means decide it again, not keep the report.
+pub(crate) fn send_back_to_sift_with(
+    services: &Services,
+    items: impl Iterator<Item = (DigId, MessageId)>,
+    retire_user_decisions: bool,
+) -> Result<SentBack> {
     let finds = services.get::<riddle_finds::service::FindService>();
     let index = services.stores.index();
     let mut sent = SentBack {
@@ -1385,8 +1396,9 @@ pub(crate) fn send_back_to_sift(
     let mut digs_touched: BTreeSet<DigId> = BTreeSet::new();
     for (dig_id, message_id) in items {
         let store = services.stores.dig(&dig_id)?;
-        if repo::classifications::current(&store, &message_id)?
-            .is_some_and(|k| k.mechanism == DecisionMechanism::User)
+        if !retire_user_decisions
+            && repo::classifications::current(&store, &message_id)?
+                .is_some_and(|k| k.mechanism == DecisionMechanism::User)
         {
             continue;
         }
@@ -1435,7 +1447,7 @@ struct PutBackEntry {
 
 /// The undo of `send_back_to_sift`: the prior decisions return as fresh
 /// rows, projected again, and the Finds closed for them reopen.
-fn put_back(ctx: &ActionContext, restore: &Value) -> Result<usize> {
+pub(crate) fn put_back(ctx: &ActionContext, restore: &Value) -> Result<usize> {
     let hook = ctx.services.get::<ProjectionHookHandle>();
     let entries: Vec<PutBackEntry> = serde_json::from_value(restore["messages"].clone())?;
     let mut put_back = Vec::with_capacity(entries.len());
@@ -2231,6 +2243,8 @@ async fn finish_gmail_connect(
             disabled: false,
             history_days: None,
             mailbox: None,
+            aliases: vec![],
+            signature: None,
         },
         ConnectTarget::Existing(dig) => dig,
     };

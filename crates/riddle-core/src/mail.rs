@@ -39,6 +39,25 @@ pub struct AttachmentMeta {
     pub content_id: Option<String>,
 }
 
+/// An attachment fetched to the cache directory (`fetch_attachment`): where
+/// its bytes are, for Open, Quick Look and Save. `cached` says the second
+/// open read no provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FetchedAttachment {
+    pub message_id: MessageId,
+    pub attachment_id: String,
+    /// The name the message gave it, for display and for Save.
+    pub filename: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    /// The file on disk, under the cache directory with a sanitised name.
+    pub path: String,
+    pub cached: bool,
+}
+
 /// Provider-level authentication results parsed from headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
 #[serde(rename_all = "snake_case")]
@@ -196,21 +215,101 @@ pub struct Thread {
     pub messages: Vec<Message>,
 }
 
+/// Whether a draft carries the account's signature. The Director and the
+/// CLI never write the signature themselves; Rust inserts it at save time
+/// when this says `Account` (`riddle_mail::compose::assemble_draft`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SignatureChoice {
+    #[default]
+    Account,
+    None,
+}
+
+/// Where a draft attachment's bytes come from. A local path is accepted
+/// from the user principal only; an agent attaches by reference to a
+/// message it read ("forward the PDF from Janice's mail").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum DraftAttachmentSource {
+    Local {
+        path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Forwarded {
+        message_id: MessageId,
+        attachment_id: String,
+    },
+}
+
+/// A file on its way out with a draft. `inline_cid` is set for an image
+/// the body references as `cid:`; the sender turns it into a
+/// `multipart/related` part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct Draft {
+pub struct DraftAttachment {
     pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub inline_cid: Option<String>,
+    pub source: DraftAttachmentSource,
+}
+
+/// A draft as stored and as the composer edits it. Every field a client may
+/// leave out defaults, so a draft the Director writes (`to`, `subject`,
+/// `bodyText`) and a row stored before the composer grew rich text both
+/// load. `body_text` is derived from `body_html` at save time unless the
+/// draft is `plain_text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Draft {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub dig_id: DigId,
     pub provider_id: Option<String>,
     pub thread_id: Option<ThreadId>,
     pub in_reply_to: Option<MessageId>,
+    #[serde(default)]
     pub to: Vec<Address>,
+    #[serde(default)]
     pub cc: Vec<Address>,
+    #[serde(default)]
     pub bcc: Vec<Address>,
+    #[serde(default)]
     pub subject: String,
+    #[serde(default)]
     pub body_text: String,
+    #[serde(default)]
     pub updated_at: DateTime<Utc>,
+    /// The formatted body, sanitized to the composer's allowlist at save
+    /// time; `None` for a plain-text draft. What is stored is what is sent.
+    #[serde(default)]
+    pub body_html: Option<String>,
+    /// Send text only: no HTML part, no formatting.
+    #[serde(default)]
+    pub plain_text: bool,
+    /// The sending address when it is not the account's primary: one of
+    /// the Dig's aliases. `None` sends from the primary.
+    #[serde(default)]
+    pub from: Option<Address>,
+    #[serde(default)]
+    pub signature: SignatureChoice,
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachment>,
+    /// Scheduled: the draft goes out at this time unless cancelled.
+    #[serde(default)]
+    pub send_at: Option<DateTime<Utc>>,
+    /// The send is in progress (the undo-send delay or the scheduled time
+    /// has passed and the provider call is under way).
+    #[serde(default)]
+    pub sending: bool,
 }
 
 /// What kind of label: Gmail's own (Inbox, Starred), a category tab, one
@@ -253,4 +352,27 @@ pub struct ProviderLabel {
     /// True for labels Riddle created (carry the managed-by marker).
     pub managed_by_riddle: bool,
     pub system: bool,
+}
+
+/// A calendar invitation as the message page's invite card shows it,
+/// parsed in Rust from the message's `text/calendar` part
+/// (`riddle_mail::invite`, `docs/DAILY_DRIVER_PLAN.md` §10). Times are
+/// UTC; `all_day` says the event was given as dates, so the card shows the
+/// day and no hour. `my_status` is the account's own `PARTSTAT`
+/// (`NEEDS-ACTION`, `ACCEPTED`, `TENTATIVE`, `DECLINED`) when the account
+/// is among the attendees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Invite {
+    /// `REQUEST`, `CANCEL`, `REPLY`, `PUBLISH`: the iTIP method, upper case.
+    pub method: Option<String>,
+    pub summary: Option<String>,
+    pub starts_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<DateTime<Utc>>,
+    pub all_day: bool,
+    pub location: Option<String>,
+    pub organizer: Option<Address>,
+    pub attendees: Vec<Address>,
+    pub my_status: Option<String>,
 }

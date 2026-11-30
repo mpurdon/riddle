@@ -114,6 +114,8 @@ mod tests {
             disabled: false,
             history_days: None,
             mailbox: None,
+            aliases: vec![],
+            signature: None,
         };
         let store = stores.dig(&dig.id).unwrap();
         for (pid, domain) in [

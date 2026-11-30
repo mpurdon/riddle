@@ -2,6 +2,7 @@
 import type { AutonomySettings } from "./AutonomySettings";
 import type { BudgetSettings } from "./BudgetSettings";
 import type { ComparisonSettings } from "./ComparisonSettings";
+import type { ComposeSettings } from "./ComposeSettings";
 import type { GmailSettings } from "./GmailSettings";
 import type { JudgeSettings } from "./JudgeSettings";
 import type { LlmSettings } from "./LlmSettings";
@@ -10,6 +11,7 @@ import type { NotificationSettings } from "./NotificationSettings";
 import type { PriorityInboxSettings } from "./PriorityInboxSettings";
 import type { PrivacyMode } from "./PrivacyMode";
 import type { ProjectionMode } from "./ProjectionMode";
+import type { SyncSettings } from "./SyncSettings";
 import type { UiLevel } from "./UiLevel";
 
 /**
@@ -48,4 +50,12 @@ effectivePrivacyDefault: PrivacyMode,
  * carries only the Meshes a test installs, because Core's throwaway
  * domain rule caught every `.example` sender first (17 Oct 2026).
  */
-installPacksOnFirstSync: boolean, launchAtLogin: boolean, closeToHide: boolean, comparison: ComparisonSettings, };
+installPacksOnFirstSync: boolean, launchAtLogin: boolean, closeToHide: boolean, comparison: ComparisonSettings, 
+/**
+ * How often mail is checked, and the quiet hours (§9).
+ */
+sync: SyncSettings, 
+/**
+ * Reading and sending: mark-read delay and the undo-send window.
+ */
+compose: ComposeSettings, };

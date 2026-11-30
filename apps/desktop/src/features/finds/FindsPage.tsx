@@ -353,7 +353,7 @@ function FindDetail({ find, selectedCount, selectedOpen, whyOpen, onWhy, onResol
               <span className="ml-auto shrink-0 text-clay">{fmtTime(lead.date)}</span>
             </div>
             <div className="px-3 py-3 selectable">
-              <MessageBody html={lead.bodyHtml} text={lead.bodyText} />
+              <MessageBody html={lead.bodyHtml} text={lead.bodyText} digId={lead.digId} messageId={lead.id} />
             </div>
             <div className="flex gap-2 border-t border-line px-3 py-2">
               <Button size="sm" variant="ghost" onClick={() => reply(lead)} title="Reply to this message">

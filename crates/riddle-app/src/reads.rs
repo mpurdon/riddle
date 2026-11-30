@@ -743,3 +743,133 @@ impl App {
         repo::activities::list(&self.stores.index(), filter, page)
     }
 }
+
+/// Composer reads (`docs/DAILY_DRIVER_PLAN.md` §7, §8): recipient
+/// suggestions and the drafts, across accounts when no Dig is named.
+impl App {
+    /// Suggestions for a To/Cc/Bcc field, ranked deterministically by
+    /// `riddle_people::rank_recipients`. The account's own address and
+    /// aliases are excluded (every enabled account's when none is named).
+    /// No Google Contacts call: People already knows everyone the user has
+    /// exchanged mail with.
+    pub fn suggest_recipients(
+        &self,
+        q: &str,
+        dig_id: Option<&DigId>,
+        limit: u32,
+    ) -> Result<Vec<Recipient>> {
+        let index = self.stores.index();
+        let q = q.trim();
+        // More than the limit, so the ranking has something to rank.
+        let people = if q.is_empty() {
+            repo::people::list(&index, 500)?
+        } else {
+            repo::people::search(&index, q, 500)?
+        };
+        let digs = match dig_id {
+            Some(d) => vec![self.dig(d)?],
+            None => self.list_digs()?,
+        };
+        let mut exclude: Vec<String> = Vec::new();
+        for d in &digs {
+            exclude.push(d.email.clone());
+            exclude.extend(d.aliases.iter().map(|a| a.email.clone()));
+        }
+        let limit = limit.clamp(1, 50) as usize;
+        Ok(riddle_people::rank_recipients(
+            &people,
+            q,
+            &exclude,
+            self.services.clock.now(),
+            limit,
+        ))
+    }
+
+    /// Drafts of one account, or of every enabled account, newest first.
+    /// A scheduled draft belongs to the Outbox (`list_scheduled`) and is
+    /// left out unless `include_scheduled`.
+    pub fn list_drafts(
+        &self,
+        dig_id: Option<&DigId>,
+        include_scheduled: bool,
+    ) -> Result<Vec<Draft>> {
+        let digs = match dig_id {
+            Some(d) => vec![self.dig(d)?],
+            None => self.list_digs()?,
+        };
+        let mut out = Vec::new();
+        for d in &digs {
+            let store = self.stores.dig(&d.id)?;
+            out.extend(
+                repo::drafts::list(&store)?
+                    .into_iter()
+                    .filter(|d| include_scheduled || d.send_at.is_none()),
+            );
+        }
+        out.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
+        Ok(out)
+    }
+
+    pub fn get_draft(&self, dig_id: &DigId, draft_id: &str) -> Result<Draft> {
+        let store = self.stores.dig(dig_id)?;
+        repo::drafts::get(&store, draft_id)?
+            .ok_or_else(|| RiddleError::not_found(format!("no draft {draft_id}")))
+    }
+
+    /// The Outbox: drafts with a send time, across accounts, soonest first.
+    pub fn list_scheduled(&self) -> Result<Vec<Draft>> {
+        let mut out: Vec<Draft> = self
+            .list_drafts(None, true)?
+            .into_iter()
+            .filter(|d| d.send_at.is_some())
+            .collect();
+        out.sort_by_key(|d| d.send_at);
+        Ok(out)
+    }
+}
+
+/// The calendar invitation in a message (`docs/DAILY_DRIVER_PLAN.md` §10):
+/// the first calendar part, fetched through the attachment cache and parsed
+/// by `riddle_mail::invite`. The card shows only when Sift's
+/// `has_calendar_part` fact says so (`engine.rs` computes it from
+/// `riddle_mail::normalize::has_calendar_part`), and this read uses the
+/// same test for which part is the invite, so the two agree.
+impl App {
+    /// `None` when the message carries no calendar part; `invalid` when
+    /// the part has no event. The user's own `PARTSTAT` is read against
+    /// the account's primary address and aliases.
+    pub async fn parse_invite(
+        &self,
+        dig_id: &DigId,
+        message_id: &MessageId,
+    ) -> Result<Option<Invite>> {
+        let store = self.stores.dig(dig_id)?;
+        let m = repo::messages::get(&store, dig_id, message_id)?
+            .ok_or_else(|| RiddleError::not_found(format!("message {message_id}")))?;
+        let dig = self.dig(dig_id)?;
+        let mut me: Vec<&str> = vec![dig.email.as_str()];
+        me.extend(dig.aliases.iter().map(|a| a.email.as_str()));
+        let part = m.attachments.iter().find(|a| {
+            a.mime_type.eq_ignore_ascii_case("text/calendar")
+                || a.mime_type.eq_ignore_ascii_case("application/ics")
+                || a.filename.to_ascii_lowercase().ends_with(".ics")
+        });
+        let ics = match part.and_then(|a| a.provider_id.as_deref()) {
+            Some(aid) => {
+                let fetched = self.fetch_attachment(dig_id, message_id, aid).await?;
+                std::fs::read_to_string(&fetched.path)
+                    .map_err(|e| RiddleError::store(format!("attachment cache read: {e}")))?
+            }
+            // The same fallback as the fact: an invite pasted inline.
+            None => match m
+                .body_text
+                .as_deref()
+                .filter(|t| t.contains("BEGIN:VCALENDAR"))
+            {
+                Some(t) => t.to_string(),
+                None => return Ok(None),
+            },
+        };
+        riddle_mail::invite::parse_invite_for(&ics, &me).map(Some)
+    }
+}

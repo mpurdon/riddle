@@ -45,9 +45,11 @@ describe('the mock Action layer follows the confirmation tiers', () => {
     await expect(invokeAction(state, inv('resolve_find', { findId: 'find_review_412' }, { pendingId: 'nope' }))).rejects.toMatchObject({ kind: 'invalid' })
   })
 
-  it('send_message is two-step and previews the real recipients; a reply resolves its Find', async () => {
+  it('send_message is two-step with the undo-send delay off and previews the real recipients; a reply resolves its Find', async () => {
     state.writes = 'allow'
     state.armed = true
+    // With the delay on the delay is the confirmation (in_place_undo) and the send is scheduled; see outgoing.test.tsx.
+    state.settings.compose.undoSendSeconds = 0
     const pending = await expectPending('send_message', { digId: 'dig_personal', draftId: 'draft_1' })
     expect(pending.confirmation).toBe('two_step')
     const real = pending.realArguments as { to: { email: string }[]; subject: string }

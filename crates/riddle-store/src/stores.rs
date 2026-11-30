@@ -52,9 +52,19 @@ impl Stores {
             .map(|r| r.join("digs").join(dig.as_str()))
     }
 
-    /// Open (lazily) the store for a Dig.
+    /// Open (lazily) the store for a Dig. The open happens under the write
+    /// lock, after a second look: two callers racing to open a new Dig (the
+    /// first sync job and the status refresh behind the Action that added
+    /// it) each opened their own store and the last one in won the map. On
+    /// disk that was two connections to one file; in memory it was two
+    /// databases, and the sync's pages went into the one nobody kept
+    /// (2 Nov 2026, seen as tests whose synced Dig came back empty).
     pub fn dig(&self, dig: &DigId) -> Result<Arc<Store>> {
         if let Some(s) = self.digs.read().get(dig) {
+            return Ok(s.clone());
+        }
+        let mut digs = self.digs.write();
+        if let Some(s) = digs.get(dig) {
             return Ok(s.clone());
         }
         let store = match &self.root {
@@ -65,7 +75,7 @@ impl Stores {
             None => Store::in_memory(StoreKind::Dig)?,
         };
         let store = Arc::new(store);
-        self.digs.write().insert(dig.clone(), store.clone());
+        digs.insert(dig.clone(), store.clone());
         Ok(store)
     }
 

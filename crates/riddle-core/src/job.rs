@@ -43,12 +43,18 @@ pub enum JobKind {
     ShadowEvaluation,
     TemporalSift,
     Maintenance,
+    /// One draft's send at its `send_at`: the undo-send delay or a send
+    /// later (DAILY_DRIVER_PLAN §8). Durable, so a send due while Riddle
+    /// was closed goes on the next launch.
+    SendScheduled,
 }
 
 impl JobKind {
     pub fn default_priority(self) -> Priority {
         match self {
-            JobKind::BulkAction | JobKind::MeshSimulation => Priority::Interactive,
+            JobKind::BulkAction | JobKind::MeshSimulation | JobKind::SendScheduled => {
+                Priority::Interactive
+            }
             JobKind::Sift | JobKind::IncrementalSync | JobKind::TemporalSift => Priority::Incoming,
             JobKind::CatchUp | JobKind::InitialSync => Priority::CatchUp,
             JobKind::Projection => Priority::Projection,
@@ -79,6 +85,7 @@ impl JobKind {
             JobKind::ShadowEvaluation => "shadow_evaluation",
             JobKind::TemporalSift => "temporal_sift",
             JobKind::Maintenance => "maintenance",
+            JobKind::SendScheduled => "send_scheduled",
         }
     }
 }
@@ -138,6 +145,12 @@ pub struct Job {
     pub checkpoint: serde_json::Value,
     pub cancellable: bool,
     pub attempts: u32,
+    /// Not before this time: a scheduled send waits in the queue until it
+    /// is due, visible in the Task Centre with its time. `None` runs when
+    /// the scheduler reaches it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub due_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -190,4 +203,23 @@ pub struct TaskCentre {
     #[serde(default)]
     #[ts(optional)]
     pub boot_error: Option<String>,
+    /// The poll cadence the sync loop is in and when a sync last heard
+    /// from the provider ("Idle, checking every 5 min · heard 2 min ago";
+    /// DAILY_DRIVER_PLAN §9). `None` before the loop has run.
+    #[serde(default)]
+    #[ts(optional)]
+    pub polling: Option<PollingStatus>,
+}
+
+/// The adaptive poll cadence as the Task Centre shows it (§9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PollingStatus {
+    /// `active`, `away`, `idle`, `quiet_hours` or `manual`.
+    pub state: String,
+    /// Seconds between polls; `None` while nothing polls on its own.
+    pub every_seconds: Option<u32>,
+    /// When a sync last got an answer from the provider.
+    pub heard_at: Option<DateTime<Utc>>,
 }

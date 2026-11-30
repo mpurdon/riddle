@@ -301,7 +301,30 @@ impl OutboxProcessor {
                 continue;
             };
             let known = repo::messages::labels_of(&store, &message_id)?;
-            if non_volatile(&known) != non_volatile(&live.labels) {
+            // The labels this row itself writes are not evidence of a
+            // conflict: a fast action (trash, spam) writes them to the store
+            // at once so the row leaves the list before Gmail has heard, and
+            // the store then differs from the provider by exactly those. The
+            // rest of the labels still have to agree.
+            let own: HashSet<String> = row
+                .payload
+                .add
+                .iter()
+                .chain(&row.payload.remove)
+                .flat_map(|n| {
+                    [Some(n.clone()), resolver.id_of(n).map(str::to_string)]
+                        .into_iter()
+                        .flatten()
+                })
+                .collect();
+            let disputed = |labels: &[String]| -> HashSet<String> {
+                non_volatile(labels)
+                    .into_iter()
+                    .filter(|l| !own.contains(*l))
+                    .map(str::to_string)
+                    .collect()
+            };
+            if disputed(&known) != disputed(&live.labels) {
                 // Provider-side change wins (§15). Record, adopt, move on.
                 rwarn!(
                     Category::Projection,

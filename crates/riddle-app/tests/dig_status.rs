@@ -30,6 +30,8 @@ fn gmail_dig(app: &App) -> Dig {
         disabled: false,
         history_days: None,
         mailbox: None,
+        aliases: vec![],
+        signature: None,
     };
     repo::digs::upsert(&app.stores.index(), &dig).unwrap();
     dig
@@ -59,6 +61,7 @@ fn sync_job(app: &App, dig: &Dig, kind: JobKind, status: JobStatus) {
         checkpoint: serde_json::Value::Null,
         cancellable: true,
         attempts: 1,
+        due_at: None,
         created_at: now,
         started_at: Some(now),
         finished_at: Some(now),

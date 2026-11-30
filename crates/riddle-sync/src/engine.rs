@@ -31,7 +31,10 @@
 //! filters in view. Sync never decides it.
 
 use chrono::{DateTime, Duration, Utc};
-use riddle_core::{Dig, DigId, EventSink, Message, MessageId, RiddleEvent, ThreadId, UserProfile};
+use riddle_core::{
+    Address, Alias, AliasSource, Dig, DigId, EventSink, Message, MessageId, RiddleEvent, ThreadId,
+    UserProfile,
+};
 use riddle_errors::{ErrorKind, Result};
 use riddle_mail::{Change, Detail, ListPage, MailProvider};
 use riddle_observability::{rdebug, rinfo, rwarn, swallowed, Category, Timed};
@@ -721,7 +724,71 @@ impl SyncEngine {
             }
             Ok(())
         })?;
+        self.learn_aliases(messages);
         Ok((messages.len() as u64, threads))
+    }
+
+    /// Any `From:` on a sent message that is not the account's primary is
+    /// an address the account can send as (Gmail only sends as configured
+    /// addresses), so the page's sent mail teaches the Dig its aliases
+    /// without a settings scope (`docs/DAILY_DRIVER_PLAN.md` §7). The Dig
+    /// is re-read so a setting saved meanwhile is not overwritten, and the
+    /// user's manual aliases are kept. Bookkeeping: never fails the sync.
+    fn learn_aliases(&self, messages: &[Message]) {
+        let mut seen: Vec<&Address> = Vec::new();
+        for m in messages.iter().filter(|m| m.is_sent) {
+            let e = &m.from.email;
+            if e.is_empty()
+                || !e.contains('@')
+                || self.dig.email.eq_ignore_ascii_case(e)
+                || seen.iter().any(|a| a.email.eq_ignore_ascii_case(e))
+            {
+                continue;
+            }
+            seen.push(&m.from);
+        }
+        if seen.is_empty() {
+            return;
+        }
+        let result = (|| -> Result<usize> {
+            let index = self.stores.index();
+            let Some(mut dig) = repo::digs::get(&index, &self.dig.id)? else {
+                return Ok(0);
+            };
+            let mut added = 0;
+            for a in seen {
+                if dig.can_send_as(&a.email) {
+                    continue;
+                }
+                dig.aliases.push(Alias {
+                    email: a.email.to_lowercase(),
+                    name: a.name.clone(),
+                    source: AliasSource::Derived,
+                });
+                added += 1;
+            }
+            if added > 0 {
+                repo::digs::upsert(&index, &dig)?;
+                self.events.emit(RiddleEvent::SettingsChanged);
+            }
+            Ok(added)
+        })();
+        match result {
+            Ok(0) => {}
+            Ok(n) => rinfo!(
+                Category::Sync,
+                "dig {} learned {} aliases from sent mail",
+                self.dig.id,
+                n
+            ),
+            Err(e) => swallowed!(
+                Category::Sync,
+                "alias_learning",
+                e,
+                "alias learning failed for dig {}",
+                self.dig.id
+            ),
+        }
     }
 
     /// Bookkeeping after a page: Thread State for the threads it touched

@@ -51,6 +51,11 @@ export function useMailPlaces() {
   return useQuery({ queryKey: [...qk.places, digId], queryFn: () => api.mailPlaces(digId), staleTime: 30_000 })
 }
 
+/** The Outbox: scheduled drafts across accounts, soonest first; the mail column's row and the Outbox list share it. */
+export function useScheduled() {
+  return useQuery({ queryKey: qk.scheduled, queryFn: api.listScheduled, staleTime: 15_000 })
+}
+
 /** A label id as its name: the account's own label list first, then Gmail's built-in names. */
 export function useLabelName(): (id: string, digId?: string) => string {
   const labels = useLabels().data

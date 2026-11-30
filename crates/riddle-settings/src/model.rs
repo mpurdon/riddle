@@ -522,6 +522,91 @@ impl Default for ComparisonSettings {
     }
 }
 
+/// How often mail is checked while there is system input (DAILY_DRIVER_PLAN
+/// §9). The other tiers (away, idle, quiet hours) are not settings; they
+/// follow from this one. `Manual` polls only on request: window focus,
+/// Sync now, a send or an outbox drain still sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[ts(export)]
+pub enum ActiveCadence {
+    #[default]
+    #[serde(rename = "10s")]
+    TenSeconds,
+    #[serde(rename = "1m")]
+    OneMinute,
+    #[serde(rename = "manual")]
+    Manual,
+}
+
+/// A nightly window in which polling slows to every 15 minutes while there
+/// is no input (§9). About polling only: the notification brief has its own
+/// times (`NotificationSettings::brief_times`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct QuietHours {
+    pub enabled: bool,
+    /// Local "HH:MM".
+    pub from: String,
+    /// Local "HH:MM"; earlier than `from` means the window crosses midnight.
+    pub to: String,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            from: "23:00".into(),
+            to: "07:00".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct SyncSettings {
+    pub active_cadence: ActiveCadence,
+    pub quiet_hours: QuietHours,
+}
+
+/// When an opened message is marked read (§3): the wire strings are what
+/// the message pane switches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[ts(export)]
+pub enum MarkReadAfter {
+    #[serde(rename = "never")]
+    Never,
+    #[serde(rename = "at_once")]
+    AtOnce,
+    #[default]
+    #[serde(rename = "1s")]
+    OneSecond,
+    #[serde(rename = "3s")]
+    ThreeSeconds,
+}
+
+/// The seconds an undo-send may hold a message (§8); 0 sends at once.
+pub const UNDO_SEND_CHOICES: &[u32] = &[0, 5, 10, 20, 30];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct ComposeSettings {
+    pub mark_read_after: MarkReadAfter,
+    /// One of `UNDO_SEND_CHOICES`.
+    pub undo_send_seconds: u32,
+}
+
+impl Default for ComposeSettings {
+    fn default() -> Self {
+        Self {
+            mark_read_after: MarkReadAfter::OneSecond,
+            undo_send_seconds: 10,
+        }
+    }
+}
+
 /// The config file (`settings.toml`). See the module header.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
@@ -569,6 +654,12 @@ pub struct Settings {
     pub close_to_hide: bool,
     #[serde(default)]
     pub comparison: ComparisonSettings,
+    /// How often mail is checked, and the quiet hours (§9).
+    #[serde(default)]
+    pub sync: SyncSettings,
+    /// Reading and sending: mark-read delay and the undo-send window.
+    #[serde(default)]
+    pub compose: ComposeSettings,
 }
 
 impl Default for Settings {
@@ -605,6 +696,8 @@ impl Settings {
             launch_at_login: false,
             close_to_hide: true,
             comparison: ComparisonSettings::default(),
+            sync: SyncSettings::default(),
+            compose: ComposeSettings::default(),
         }
     }
 
@@ -719,6 +812,17 @@ impl Settings {
         }
         if self.llm.provider == LlmProvider::Bedrock && self.llm.region.trim().is_empty() {
             problems.push("llm.region must not be empty".into());
+        }
+        for (name, t) in [
+            ("sync.quietHours.from", &self.sync.quiet_hours.from),
+            ("sync.quietHours.to", &self.sync.quiet_hours.to),
+        ] {
+            if NotificationSettings::parse_time(t).is_none() {
+                problems.push(format!("{name}: {t:?} is not HH:MM"));
+            }
+        }
+        if !UNDO_SEND_CHOICES.contains(&self.compose.undo_send_seconds) {
+            problems.push("compose.undoSendSeconds must be 0, 5, 10, 20 or 30".into());
         }
         if problems.is_empty() {
             Ok(())
@@ -1054,6 +1158,62 @@ mod tests {
         assert!(!text.contains("effectivePrivacyDefault"), "{text}");
         assert!(text.contains("useBuiltinClient = true"), "{text}");
         assert!(text.contains("schemaVersion = 1"));
+    }
+
+    #[test]
+    fn sync_and_compose_settings_default_to_the_plan_and_use_the_short_wire_names() {
+        let s = Settings::prod_defaults();
+        assert_eq!(s.sync.active_cadence, ActiveCadence::TenSeconds);
+        assert!(s.sync.quiet_hours.enabled);
+        assert_eq!(s.sync.quiet_hours.from, "23:00");
+        assert_eq!(s.sync.quiet_hours.to, "07:00");
+        assert_eq!(s.compose.mark_read_after, MarkReadAfter::OneSecond);
+        assert_eq!(s.compose.undo_send_seconds, 10);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["sync"]["activeCadence"], "10s");
+        assert_eq!(json["compose"]["markReadAfter"], "1s");
+        for (cadence, wire) in [
+            (ActiveCadence::TenSeconds, "\"10s\""),
+            (ActiveCadence::OneMinute, "\"1m\""),
+            (ActiveCadence::Manual, "\"manual\""),
+        ] {
+            assert_eq!(serde_json::to_string(&cadence).unwrap(), wire);
+        }
+        for (after, wire) in [
+            (MarkReadAfter::Never, "\"never\""),
+            (MarkReadAfter::AtOnce, "\"at_once\""),
+            (MarkReadAfter::OneSecond, "\"1s\""),
+            (MarkReadAfter::ThreeSeconds, "\"3s\""),
+        ] {
+            assert_eq!(serde_json::to_string(&after).unwrap(), wire);
+        }
+        // A file from before the sections existed loads with the defaults.
+        let old: Settings = toml::from_str("schemaVersion = 1\n").unwrap();
+        assert_eq!(old.sync, SyncSettings::default());
+        assert_eq!(old.compose, ComposeSettings::default());
+        let text = s.to_toml_string().unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.sync, s.sync);
+        assert_eq!(back.compose, s.compose);
+    }
+
+    #[test]
+    fn quiet_hours_times_and_the_undo_send_window_are_validated() {
+        let mut s = Settings::prod_defaults();
+        s.sync.quiet_hours.from = "9:00".into();
+        s.sync.quiet_hours.to = "25:00".into();
+        s.compose.undo_send_seconds = 7;
+        let err = s.validate().unwrap_err();
+        assert_eq!(err.kind, riddle_errors::ErrorKind::Invalid);
+        let problems = err.detail.unwrap()["problems"].as_array().unwrap().len();
+        assert_eq!(
+            problems, 2,
+            "one for the hour without its zero, one for the window"
+        );
+        let mut ok = Settings::prod_defaults();
+        ok.sync.quiet_hours.from = "22:30".into();
+        ok.compose.undo_send_seconds = 0;
+        ok.validate().unwrap();
     }
 
     #[test]

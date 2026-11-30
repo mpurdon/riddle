@@ -45,7 +45,8 @@ import { PageHeader } from '@/components/Bits'
 import { MessageList } from './MessageList'
 import { PreviewAside } from './MessagePreview'
 import { CHOOSER_HEIGHT, CHOOSER_TYPES_HEIGHT, DisagreeChooser, ROW_ERROR_HEIGHT, RowError, ShadowControls } from './ShadowReview'
-import { MailColumn, useMailColumnSlim } from './MailColumn'
+import { MailColumn, OUTBOX, useMailColumnSlim } from './MailColumn'
+import { OutboxList } from './OutboxList'
 import { PlacePicker } from './PlacePicker'
 import { placeTrail } from './places'
 import { MessageOverlays, MessageToolbar, TriageError, useMessageTriage } from './useMessageTriage'
@@ -109,7 +110,9 @@ export default function InboxPage() {
     }),
     [disposition, stratum, label, place, from, since, until, shadow],
   )
-  const q = usePagedMessages({ digId, filter, query: query || null })
+  // The Outbox is Riddle's own list of scheduled drafts, not a message filter.
+  const outbox = place === OUTBOX && !shadow
+  const q = usePagedMessages({ digId, filter, query: query || null, enabled: !outbox })
   // A new place clears the old filters' place-like cousins and the search.
   const goPlace = useCallback(
     (p: string) => {
@@ -178,6 +181,20 @@ export default function InboxPage() {
       : { ...triage.shortcuts, ...placeKeys },
   )
   if (q.error) return <ErrorCard error={q.error} onRetry={() => q.refetch()} />
+  if (outbox) {
+    return (
+      <div className="relative flex min-h-0 flex-1">
+        <MailColumn places={places} place={place} onPlace={goPlace} slim={slim} onSlim={setSlim} />
+        <PlacePicker open={picking} onOpenChange={setPicking} places={places} onPlace={goPlace} />
+        <div className="relative flex min-w-0 flex-1 flex-col">
+          <PageHeader title="Outbox" subtitle="Waiting to send · opening a draft cancels its send" />
+          <div className="min-h-0 flex-1 overflow-auto">
+            <OutboxList />
+          </div>
+        </div>
+      </div>
+    )
+  }
   // Reviewed among the loaded rows, of the exact total; the count converges as pages load.
   const reviewed = items.filter((m) => m.shadowReview).length
   const total = q.total ?? items.length

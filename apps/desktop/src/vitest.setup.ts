@@ -32,3 +32,12 @@ try {
 } catch {
   /* ignore */
 }
+
+// ProseMirror (the composer's editor) measures the selection to scroll it
+// into view; jsdom lays nothing out, so the measurements answer zero.
+const zeroRect = () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON: () => ({}) })
+const noRects = () => ({ length: 0, item: () => null, [Symbol.iterator]: function* () {} }) as unknown as DOMRectList
+Range.prototype.getBoundingClientRect = zeroRect as never
+Range.prototype.getClientRects = noRects as never
+Element.prototype.getClientRects = noRects as never
+if (!document.elementFromPoint) document.elementFromPoint = () => null

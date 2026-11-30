@@ -90,6 +90,7 @@ pub fn snapshot(
         as_of: clock.now(),
         booting: None,
         boot_error: None,
+        polling: None,
     }
 }
 
@@ -118,6 +119,7 @@ mod tests {
             checkpoint: serde_json::Value::Null,
             cancellable: true,
             attempts: 0,
+            due_at: None,
             created_at: now,
             started_at: None,
             finished_at: None,

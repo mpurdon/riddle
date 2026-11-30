@@ -8,6 +8,7 @@
 //! live in the index store (`mail.pinned`), changed only by the
 //! `pin_place` and `unpin_place` Actions.
 
+use crate::mail_state::set_unread;
 use crate::App;
 use riddle_actions::{ActionContext, ActionResult};
 use riddle_core::*;
@@ -380,54 +381,6 @@ fn unread_at(stores: &riddle_store::Stores, dig: &Dig, place: &Place) -> Result<
             None => return Ok(ids),
         }
     }
-}
-
-/// Mark messages read or unread: the store now, Gmail through the outbox when
-/// the account's projection allows writes. UNREAD is a volatile label, so
-/// the store's copy is written here rather than waiting for the provider;
-/// a sync that finds Gmail's copy different (a Dig that never writes) keeps
-/// Gmail's, as it does for every label.
-fn set_unread(ctx: &ActionContext, dig: &Dig, ids: &[MessageId], unread: bool) -> Result<usize> {
-    let store = ctx.services.stores.dig(&dig.id)?;
-    let mut writes = Vec::new();
-    for id in ids {
-        let Some(m) = repo::messages::get(&store, &dig.id, id)? else {
-            continue;
-        };
-        let mut labels = m.labels.clone();
-        let has = labels.iter().any(|l| l == UNREAD);
-        if has == unread {
-            continue;
-        }
-        if unread {
-            labels.push(UNREAD.into());
-        } else {
-            labels.retain(|l| l != UNREAD);
-        }
-        if dig.projection != ProjectionMode::None {
-            let (add, remove) = match unread {
-                true => (vec![UNREAD.to_string()], vec![]),
-                false => (vec![], vec![UNREAD.to_string()]),
-            };
-            riddle_projection::outbox::enqueue(
-                &store,
-                &m,
-                &riddle_projection::plan::ProjectionPlan { add, remove },
-                if unread { "unread" } else { "read" },
-                Some(ctx.activity_id.as_str()),
-            )?;
-        }
-        writes.push((m.id, labels));
-    }
-    repo::messages::set_labels_many(&store, &writes)?;
-    if !writes.is_empty() {
-        ctx.services.emit(RiddleEvent::MessagesChanged {
-            dig_id: dig.id.clone(),
-            count: writes.len() as u64,
-        });
-        ctx.services.emit(RiddleEvent::SummaryChanged);
-    }
-    Ok(writes.len())
 }
 
 /// `mark_place_read`: every unread message at a place, read. Undo marks

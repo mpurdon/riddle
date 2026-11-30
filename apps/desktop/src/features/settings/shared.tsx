@@ -10,6 +10,7 @@ import { useAction } from '@/lib/useAction'
 import { Button } from '@/components/ui/Button'
 import { Chip } from '@/components/ui/Chip'
 import { Field, Input } from '@/components/ui/Field'
+import { Tip } from '@/components/ui/Tooltip'
 
 export function Section({ id, title, children, description }: { id: string; title: string; description?: string; children: React.ReactNode }) {
   return (
@@ -47,6 +48,41 @@ export function NumberSetting({ value, onCommit, min, max, step, className, labe
       className={className}
       aria-label={label}
     />
+  )
+}
+
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+/**
+ * A local "HH:MM" that saves when you leave the field, as `NumberSetting`
+ * does; a value the backend would refuse is put back rather than sent.
+ * A disabled field carries its reason.
+ */
+export function TimeSetting({ value, onCommit, label, disabledReason, className }: { value: string; onCommit: (v: string) => void; label: string; disabledReason?: string | null; className?: string }) {
+  const [draft, setDraft] = useDraft(value)
+  const commit = () => {
+    const v = draft.trim()
+    if (v !== value && TIME_RE.test(v)) onCommit(v)
+    else if (!TIME_RE.test(v)) setDraft(value)
+  }
+  const input = (
+    <Input
+      type="time"
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+      disabled={!!disabledReason}
+      className={className}
+      aria-label={label}
+    />
+  )
+  return disabledReason ? (
+    <Tip text={disabledReason}>
+      <span className="inline-flex">{input}</span>
+    </Tip>
+  ) : (
+    input
   )
 }
 

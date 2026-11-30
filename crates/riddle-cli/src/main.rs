@@ -142,6 +142,151 @@ enum Command {
         #[arg(long)]
         allow_mutations: bool,
     },
+    /// Read state, stars, Trash and spam on messages, through the same
+    /// Actions as the keys in the app (undo is on the Activity row).
+    Mail {
+        #[command(subcommand)]
+        sub: MailCmd,
+    },
+    /// Drafts: write one, reply, attach a file, send now or later, list.
+    Draft {
+        #[command(subcommand)]
+        sub: DraftCmd,
+    },
+    /// The Outbox: drafts scheduled to send, and cancelling one.
+    Outbox {
+        #[command(subcommand)]
+        sub: OutboxCmd,
+    },
+}
+
+/// The messages a bulk mail verb acts on: ids with `--dig`, or links
+/// copied from a message page, which carry the Dig. One account per run.
+#[derive(clap::Args)]
+struct MailArgs {
+    /// Message ids, or riddle://message/<digId>/<messageId> links.
+    #[arg(required = true)]
+    ids: Vec<String>,
+    /// The account the ids belong to (not needed with links).
+    #[arg(long)]
+    dig: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum MailCmd {
+    /// Mark read (mark_read).
+    Read(MailArgs),
+    /// Mark unread (mark_unread).
+    Unread(MailArgs),
+    /// Star (star_messages).
+    Star(MailArgs),
+    /// Take the star off (star_messages).
+    Unstar(MailArgs),
+    /// Move to Trash (move_to_trash).
+    Trash(MailArgs),
+    /// Report as spam: Contamination here, SPAM at Gmail (report_spam).
+    Spam(MailArgs),
+    /// Not spam: back to the inbox and decided again (not_spam).
+    Notspam(MailArgs),
+}
+
+#[derive(Subcommand)]
+enum DraftCmd {
+    /// Write a new draft (create_draft). Rust adds the signature.
+    New {
+        /// A recipient, `Name <a@b>` or `a@b`; repeat for more.
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        /// A Cc recipient; repeat for more.
+        #[arg(long)]
+        cc: Vec<String>,
+        /// A Bcc recipient; repeat for more.
+        #[arg(long)]
+        bcc: Vec<String>,
+        #[arg(long, default_value = "")]
+        subject: String,
+        /// The body, your words only.
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read the body from a file.
+        #[arg(long)]
+        body_file: Option<std::path::PathBuf>,
+        /// Send from one of the account's aliases instead of its address.
+        #[arg(long)]
+        from: Option<String>,
+        /// Text only: no HTML part.
+        #[arg(long)]
+        plain: bool,
+        /// The account; not needed when only one is connected.
+        #[arg(long)]
+        dig: Option<String>,
+    },
+    /// Reply to a message: a draft to its Reply-To or sender, in its
+    /// thread, with the original quoted under an attribution line.
+    Reply {
+        /// A message id (with --dig) or a riddle://message/… link.
+        message: String,
+        #[arg(long)]
+        dig: Option<String>,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        #[arg(long)]
+        body_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Attach a local file to a draft (add_draft_attachment).
+    Attach {
+        draft: String,
+        path: std::path::PathBuf,
+        /// An image the body references by cid.
+        #[arg(long)]
+        inline: bool,
+        #[arg(long)]
+        dig: Option<String>,
+    },
+    /// Send a draft now, or at a time (send_message).
+    Send {
+        draft: String,
+        /// Schedule the send: an RFC 3339 time in the future.
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(long)]
+        dig: Option<String>,
+    },
+    /// List open drafts, newest first (scheduled ones are in the Outbox).
+    List {
+        #[arg(long)]
+        dig: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OutboxCmd {
+    /// Drafts scheduled to send, soonest first, with their send times.
+    List,
+    /// Cancel a scheduled send; the draft reopens (cancel_send).
+    Cancel {
+        draft: String,
+        #[arg(long)]
+        dig: Option<String>,
+    },
+}
+
+/// A body from `--body` or `--body-file`.
+fn body_text(
+    body: Option<String>,
+    file: Option<std::path::PathBuf>,
+) -> Result<String, RiddleError> {
+    if let Some(b) = body {
+        return Ok(b);
+    }
+    if let Some(f) = file {
+        return Ok(std::fs::read_to_string(f)?);
+    }
+    Err(RiddleError::invalid(
+        "give the body with --body or --body-file",
+    ))
 }
 
 #[derive(Subcommand)]
@@ -190,6 +335,7 @@ async fn open_app(prod: bool, offline: bool) -> Result<Arc<App>, RiddleError> {
     App::open(AppConfig {
         data_dir: Some(dirs.data),
         config_dir: Some(dirs.config),
+        cache_dir: Some(dirs.cache),
         dev: profile.is_dev(),
         build,
         keychain_service: profile.keychain_service(),
@@ -221,7 +367,7 @@ async fn invoke(
         match rt.invoke(inv.clone()).await {
             Ok(out) => {
                 return Ok(
-                    serde_json::json!({ "result": out.result, "activityId": out.activity_id, "replayed": out.replayed }),
+                    serde_json::json!({ "result": out.result, "activityId": out.activity_id, "replayed": out.replayed, "summary": out.summary }),
                 )
             }
             Err(e) if e.kind == ErrorKind::NeedsConfirmation => {
@@ -261,6 +407,33 @@ async fn invoke(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The mail, draft and outbox verbs: invoke, then say the Activity sentence
+/// on stderr ("Marked 3 messages read") beside the JSON on stdout.
+async fn act(
+    rt: &Runtime,
+    name: &str,
+    args: serde_json::Value,
+    dig: Option<&DigId>,
+    yes: bool,
+    progress: bool,
+) -> Result<serde_json::Value, RiddleError> {
+    let out = invoke(
+        rt,
+        name,
+        &args.to_string(),
+        dig.map(|d| d.to_string()),
+        yes,
+        progress,
+    )
+    .await?;
+    if let Some(s) = out.get("summary").and_then(|s| s.as_str()) {
+        if !s.is_empty() {
+            eprintln!("{s}");
+        }
+    }
+    Ok(out)
 }
 
 #[tokio::main]
@@ -514,6 +687,141 @@ async fn run(cli: Cli, yes: bool) -> Result<(), RiddleError> {
                 .await?;
             return Ok(());
         }
+        Command::Mail { sub } => {
+            let (action, starred, m) = match sub {
+                MailCmd::Read(m) => ("mark_read", None, m),
+                MailCmd::Unread(m) => ("mark_unread", None, m),
+                MailCmd::Star(m) => ("star_messages", Some(true), m),
+                MailCmd::Unstar(m) => ("star_messages", Some(false), m),
+                MailCmd::Trash(m) => ("move_to_trash", None, m),
+                MailCmd::Spam(m) => ("report_spam", None, m),
+                MailCmd::Notspam(m) => ("not_spam", None, m),
+            };
+            let (dig_id, ids) = riddle_cli::message_refs(m.dig.as_deref(), &m.ids)?;
+            let mut args = serde_json::json!({ "digId": dig_id, "messageIds": ids });
+            if let Some(s) = starred {
+                args["starred"] = serde_json::json!(s);
+            }
+            act(&app.runtime, action, args, Some(&dig_id), yes, cli.progress).await?
+        }
+        Command::Draft { sub } => match sub {
+            DraftCmd::New {
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                body_file,
+                from,
+                plain,
+                dig,
+            } => {
+                let dig_id = riddle_cli::resolve_dig(&app, dig.as_deref())?;
+                let parse = |v: Vec<String>| -> Result<Vec<Address>, RiddleError> {
+                    v.iter().map(|s| riddle_cli::address(s)).collect()
+                };
+                let draft = Draft {
+                    dig_id: dig_id.clone(),
+                    to: parse(to)?,
+                    cc: parse(cc)?,
+                    bcc: parse(bcc)?,
+                    subject,
+                    body_text: body_text(body, body_file)?,
+                    from: from.as_deref().map(riddle_cli::address).transpose()?,
+                    plain_text: plain,
+                    ..Default::default()
+                };
+                act(
+                    &app.runtime,
+                    "create_draft",
+                    serde_json::json!({ "digId": dig_id, "draft": draft }),
+                    Some(&dig_id),
+                    yes,
+                    cli.progress,
+                )
+                .await?
+            }
+            DraftCmd::Reply {
+                message,
+                dig,
+                body,
+                body_file,
+                plain,
+            } => {
+                let (dig_id, message_id) = riddle_cli::message_ref(dig.as_deref(), &message)?;
+                let original = app.get_message(&dig_id, &message_id)?;
+                let draft = riddle_cli::reply_draft(&original, &body_text(body, body_file)?, plain);
+                act(
+                    &app.runtime,
+                    "create_draft",
+                    serde_json::json!({ "digId": dig_id, "draft": draft }),
+                    Some(&dig_id),
+                    yes,
+                    cli.progress,
+                )
+                .await?
+            }
+            DraftCmd::Attach {
+                draft,
+                path,
+                inline,
+                dig,
+            } => {
+                let d = riddle_cli::find_draft(&app, dig.as_deref(), &draft)?;
+                // The Action checks the file; an absolute path survives a
+                // later send from another working directory.
+                let path = std::path::absolute(&path).unwrap_or(path);
+                act(
+                    &app.runtime,
+                    "add_draft_attachment",
+                    serde_json::json!({ "digId": d.dig_id, "draftId": d.id, "source": { "kind": "local", "path": path }, "inline": inline }),
+                    Some(&d.dig_id),
+                    yes,
+                    cli.progress,
+                )
+                .await?
+            }
+            DraftCmd::Send { draft, at, dig } => {
+                let d = riddle_cli::find_draft(&app, dig.as_deref(), &draft)?;
+                let mut args = serde_json::json!({ "digId": d.dig_id, "draftId": d.id });
+                if let Some(at) = at {
+                    args["sendAt"] = serde_json::json!(at);
+                }
+                act(
+                    &app.runtime,
+                    "send_message",
+                    args,
+                    Some(&d.dig_id),
+                    yes,
+                    cli.progress,
+                )
+                .await?
+            }
+            DraftCmd::List { dig } => {
+                let drafts = app.list_drafts(dig.map(DigId::from).as_ref(), false)?;
+                eprintln!("{}", riddle_cli::format_drafts(&drafts));
+                serde_json::to_value(drafts)?
+            }
+        },
+        Command::Outbox { sub } => match sub {
+            OutboxCmd::List => {
+                let drafts = app.list_scheduled()?;
+                eprintln!("{}", riddle_cli::format_drafts(&drafts));
+                serde_json::to_value(drafts)?
+            }
+            OutboxCmd::Cancel { draft, dig } => {
+                let d = riddle_cli::find_draft(&app, dig.as_deref(), &draft)?;
+                act(
+                    &app.runtime,
+                    "cancel_send",
+                    serde_json::json!({ "digId": d.dig_id, "draftId": d.id }),
+                    Some(&d.dig_id),
+                    yes,
+                    cli.progress,
+                )
+                .await?
+            }
+        },
         Command::Paths => unreachable!(),
     };
     if cli.progress {

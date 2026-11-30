@@ -1,16 +1,23 @@
-//! Mail Actions: drafts and sending, Dig management, and Demo Mode's
-//! injection (`docs/COMMANDS.md`). Sending is TwoStep and its preview shows
-//! the real recipients from the stored draft, not whatever the caller typed
-//! (§58 control 4); it is not undoable and says so. Archive, restore, label
-//! and snooze live in `riddle-projection` because they enqueue provider
-//! writes; `refresh_now` lives in `riddle-sync`.
+//! Mail Actions: drafts, their files, sending now or later, Dig management,
+//! and Demo Mode's injection (`docs/COMMANDS.md`). Sending is TwoStep and
+//! its preview shows the real recipients from the stored draft, not
+//! whatever the caller typed (§58 control 4); with the undo-send delay on,
+//! the user's send is scheduled and the delay is the confirmation
+//! (`docs/DAILY_DRIVER_PLAN.md` §8), undoable until the job goes. A draft's
+//! files are the user's to name by path and an agent's to name by
+//! reference only (§11). The provider draft mirror is throttled to one push
+//! every thirty seconds because a draft with files uploaded them on every
+//! autosave (§6). Archive, restore, label and snooze live in
+//! `riddle-projection` because they enqueue provider writes; `refresh_now`
+//! lives in `riddle-sync`.
 
+use crate::attachments::{AttachmentSourceHandle, DraftFiles};
 use crate::fixture::{FixtureProvider, FixtureSpec};
-use crate::provider::OutgoingMessage;
+use crate::provider::{OutgoingMessage, SendProgress};
 use crate::registry::ProviderRegistry;
 use crate::triggers::RefreshTriggers;
 use async_trait::async_trait;
-use riddle_actions::{meta, Action, ActionContext, ActionResult, Preview};
+use riddle_actions::{meta, Action, ActionContext, ActionResult, Preview, Services};
 use riddle_core::*;
 use riddle_errors::{Result, RiddleError};
 use riddle_observability::{rinfo, rwarn, Category};
@@ -82,15 +89,34 @@ fn drafts_meta(name: &str, description: &str) -> ActionMeta {
 }
 
 /// Turn a stored Draft into what the provider sends, resolving the reply
-/// headers from the store.
-pub fn outgoing_from_draft(
+/// headers from the store but not the attachment bytes (`outgoing_from_draft`
+/// does both). The From is the draft's alias when it names one (checked
+/// against the Dig: an address that is not the account's is refused as
+/// `invalid`), else the primary with the profile's name; the HTML part goes
+/// unless the draft is plain text.
+pub fn outgoing_without_attachments(
     index: &Store,
     dig: &Dig,
     store: &Store,
     d: &Draft,
 ) -> Result<OutgoingMessage> {
+    crate::compose::check_from(dig, d.from.as_ref())?;
     let profile = repo::user_profile::get(index)?;
-    let from = Address::new(dig.email.clone(), profile.name.as_deref());
+    let from = match &d.from {
+        Some(a) => Address::new(
+            a.email.clone(),
+            a.name
+                .as_deref()
+                .or_else(|| {
+                    dig.aliases
+                        .iter()
+                        .find(|x| x.email.eq_ignore_ascii_case(&a.email))
+                        .and_then(|x| x.name.as_deref())
+                })
+                .or(profile.name.as_deref()),
+        ),
+        None => Address::new(dig.email.clone(), profile.name.as_deref()),
+    };
     let mut out = OutgoingMessage {
         from,
         to: d.to.clone(),
@@ -98,10 +124,15 @@ pub fn outgoing_from_draft(
         bcc: d.bcc.clone(),
         subject: d.subject.clone(),
         body_text: d.body_text.clone(),
-        body_html: None,
+        body_html: if d.plain_text {
+            None
+        } else {
+            d.body_html.clone()
+        },
         thread_provider_id: d.thread_id.as_ref().map(|t| t.provider_id().to_string()),
         in_reply_to: None,
         references: vec![],
+        attachments: vec![],
     };
     if let Some(parent_id) = &d.in_reply_to {
         if let Some(parent) = repo::messages::get(store, &dig.id, parent_id)? {
@@ -120,6 +151,289 @@ pub fn outgoing_from_draft(
     Ok(out)
 }
 
+/// The whole outgoing message: headers, body and every attachment's bytes.
+/// `Local` bytes come from the draft files, `Forwarded` ones through the
+/// `AttachmentSource` the app registered (its received-attachment cache,
+/// so a forwarded file is fetched once however many times the draft is
+/// mirrored and then sent).
+pub async fn outgoing_from_draft(
+    services: &Services,
+    dig: &Dig,
+    store: &Store,
+    d: &Draft,
+) -> Result<OutgoingMessage> {
+    let mut out = outgoing_without_attachments(&services.stores.index(), dig, store, d)?;
+    if !d.attachments.is_empty() {
+        let files = services.require::<DraftFiles>()?;
+        let source = services.get::<AttachmentSourceHandle>();
+        out.attachments =
+            crate::attachments::resolve(&files, source.as_ref().map(|s| s.0.as_ref()), dig, d)
+                .await?;
+    }
+    Ok(out)
+}
+
+/// The provider draft mirror is pushed at most this often while the person
+/// types; a save inside the window updates the store and marks the draft
+/// dirty. A draft with files would otherwise upload them on every autosave.
+pub const MIRROR_EVERY: chrono::Duration = chrono::Duration::seconds(30);
+
+/// Dig-store keys (`sync_state`) the mirror and the schedule keep per draft.
+mod keys {
+    pub fn mirrored_at(id: &str) -> String {
+        format!("draft_mirrored_at:{id}")
+    }
+    pub fn dirty(id: &str) -> String {
+        format!("draft_mirror_dirty:{id}")
+    }
+    /// When a scheduled draft went, for an undo that comes too late.
+    pub fn sent_at(id: &str) -> String {
+        format!("draft_sent_at:{id}")
+    }
+    /// The Activity that scheduled the send, for the job's provenance.
+    pub fn scheduled_by(id: &str) -> String {
+        format!("draft_scheduled_by:{id}")
+    }
+}
+
+fn mirror_is_dirty(store: &Store, id: &str) -> bool {
+    repo::sync_state::get(store, &keys::dirty(id))
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn forget_draft_keys(store: &Store, id: &str) {
+    for k in [
+        keys::mirrored_at(id),
+        keys::dirty(id),
+        keys::scheduled_by(id),
+    ] {
+        if let Err(e) = repo::sync_state::clear(store, &k) {
+            riddle_observability::swallowed!(
+                Category::Actions,
+                "draft_keys",
+                e,
+                "draft {} bookkeeping not cleared",
+                id
+            );
+        }
+    }
+}
+
+/// Push the draft to the provider's drafts when `force`, when it has no
+/// provider copy yet, or when the last push is `MIRROR_EVERY` ago;
+/// otherwise mark it dirty for the next save. A provider that is away
+/// (transient, sign-in, a copy it no longer has) keeps the draft local and
+/// dirty; anything else is the caller's error. Attachment bytes that
+/// cannot be resolved right now are treated the same way: the mirror is a
+/// convenience, the send is where a missing file is an error.
+async fn mirror_draft(
+    ctx: &ActionContext,
+    dig: &Dig,
+    store: &Store,
+    draft: &mut Draft,
+    force: bool,
+) -> Result<()> {
+    let now = ctx.services.clock.now();
+    let last = repo::sync_state::get(store, &keys::mirrored_at(&draft.id))?
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    let due = force || draft.provider_id.is_none() || last.is_none_or(|t| now - t >= MIRROR_EVERY);
+    if !due {
+        repo::sync_state::set(store, &keys::dirty(&draft.id), "1")?;
+        return Ok(());
+    }
+    let registry = ctx.services.require::<ProviderRegistry>()?;
+    let provider = registry.provider_for(dig)?;
+    let outgoing = match outgoing_from_draft(&ctx.services, dig, store, draft).await {
+        Ok(o) => o,
+        Err(e) if e.kind.is_transient() || e.kind == riddle_errors::ErrorKind::NotFound => {
+            rwarn!(
+                Category::Actions,
+                "draft {} not mirrored; attachments unresolved: {}",
+                draft.id,
+                e.kind.as_str()
+            );
+            repo::sync_state::set(store, &keys::dirty(&draft.id), "1")?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let result = match &draft.provider_id {
+        Some(pid) => provider.update_draft(pid, &outgoing).await,
+        None => provider.create_draft(&outgoing).await,
+    };
+    match result {
+        Ok(pid) => {
+            draft.provider_id = Some(pid);
+            repo::sync_state::set(store, &keys::mirrored_at(&draft.id), &now.to_rfc3339())?;
+            repo::sync_state::clear(store, &keys::dirty(&draft.id))?;
+            Ok(())
+        }
+        Err(e)
+            if e.kind.is_transient()
+                || e.kind == riddle_errors::ErrorKind::ProviderAuth
+                || e.kind == riddle_errors::ErrorKind::NotFound =>
+        {
+            // The draft still exists locally; the provider copy follows on
+            // the next save. A copy the provider lost is made afresh then.
+            if e.kind == riddle_errors::ErrorKind::NotFound {
+                draft.provider_id = None;
+            }
+            rwarn!(
+                Category::Actions,
+                "draft {} kept locally; provider draft failed: {}",
+                draft.id,
+                e.kind.as_str()
+            );
+            repo::sync_state::set(store, &keys::dirty(&draft.id), "1")?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What a provider send came back with, for the Activity row.
+#[derive(Debug, Clone)]
+pub struct SendOutcome {
+    pub message_id: MessageId,
+    pub thread_provider_id: String,
+    pub subject: String,
+    pub recipients: usize,
+    pub attachments: usize,
+}
+
+/// The send itself, shared by `send_message` now and the `SendScheduled`
+/// job later: the draft is mirrored first when it is dirty (the provider's
+/// copy is the truth of what went out), sent as the provider draft when
+/// one exists and raw otherwise, then the row and its files go, the sent
+/// copy is cached so Thread State updates before the next poll, and
+/// `MessagesChanged` is announced.
+pub async fn send_now(
+    services: &Services,
+    ctx: &ActionContext,
+    dig: &Dig,
+    store: &Store,
+    mut draft: Draft,
+    progress: Option<SendProgress<'_>>,
+) -> Result<SendOutcome> {
+    let outgoing = outgoing_from_draft(services, dig, store, &draft).await?;
+    if outgoing.recipients().is_empty() {
+        return Err(RiddleError::invalid("the draft has no recipients"));
+    }
+    crate::attachments::check_total(&draft, 0)?;
+    let registry = services.require::<ProviderRegistry>()?;
+    let provider = registry.provider_for(dig)?;
+    if draft.provider_id.is_none() || mirror_is_dirty(store, &draft.id) {
+        mirror_draft(ctx, dig, store, &mut draft, true).await?;
+    }
+    let none = |_: u64, _: u64| {};
+    let progress: SendProgress<'_> = progress.unwrap_or(&none);
+    let sent = match &draft.provider_id {
+        Some(pid) => match provider.send_draft(pid).await {
+            Ok(s) => s,
+            Err(e) if e.kind == riddle_errors::ErrorKind::NotFound => {
+                provider.send_with_progress(&outgoing, progress).await?
+            }
+            Err(e) => return Err(e),
+        },
+        None => provider.send_with_progress(&outgoing, progress).await?,
+    };
+    rinfo!(
+        Category::Actions,
+        "sent message {} in dig {} to {} recipients with {} attachments ({} bytes)",
+        sent.provider_id,
+        dig.id,
+        outgoing.recipients().len(),
+        outgoing.attachments.len(),
+        outgoing.attachment_bytes()
+    );
+    repo::drafts::remove(store, &draft.id)?;
+    forget_draft_keys(store, &draft.id);
+    if let Err(e) = repo::sync_state::set(
+        store,
+        &keys::sent_at(&draft.id),
+        &services.clock.now().to_rfc3339(),
+    ) {
+        riddle_observability::swallowed!(
+            Category::Actions,
+            "draft_sent_at",
+            e,
+            "sent time of draft {} not recorded",
+            draft.id
+        );
+    }
+    if let Some(files) = services.get::<DraftFiles>() {
+        if let Err(e) = files.remove_draft(&draft.id) {
+            riddle_observability::swallowed!(
+                Category::Actions,
+                "draft_files_remove",
+                e,
+                "files of sent draft {} not removed",
+                draft.id
+            );
+        }
+    }
+    // Best effort: bring the sent copy in now so Thread State updates
+    // before the next poll. Sync will reconcile it anyway.
+    let message_id = MessageId::for_provider(&dig.id, &sent.provider_id);
+    if let Ok(m) = provider
+        .get_message(&sent.provider_id, crate::provider::Detail::Full)
+        .await
+    {
+        if let Err(e) = repo::messages::upsert(store, &m) {
+            riddle_observability::swallowed!(
+                Category::Actions,
+                "sent_message_cache",
+                e,
+                "sent message {} not cached",
+                message_id
+            );
+        } else {
+            services.emit(RiddleEvent::MessagesChanged {
+                dig_id: dig.id.clone(),
+                count: 1,
+            });
+        }
+    }
+    Ok(SendOutcome {
+        message_id,
+        thread_provider_id: sent.thread_provider_id,
+        subject: draft.subject,
+        recipients: outgoing.recipients().len(),
+        attachments: outgoing.attachments.len(),
+    })
+}
+
+/// The job payload a scheduled send carries; also its dedupe key, so
+/// `cancel_send` finds the job again.
+pub fn scheduled_payload(dig_id: &DigId, draft_id: &str) -> Value {
+    json!({ "digId": dig_id, "draftId": draft_id })
+}
+
+/// A moment as the person reads it, in the profile's zone: "14:02" today,
+/// "Tue 09:00" within the week, "3 Nov 09:00" beyond.
+pub fn when_phrase(services: &Services, at: &chrono::DateTime<chrono::Utc>) -> String {
+    let zone = repo::user_profile::get(&services.stores.index())
+        .ok()
+        .and_then(|p| p.timezone);
+    let tz = riddle_core::user_zone(zone.as_deref());
+    let local = at.with_timezone(&tz);
+    let now = services.clock.now().with_timezone(&tz);
+    if local.date_naive() == now.date_naive() {
+        local.format("%H:%M").to_string()
+    } else if (local.date_naive() - now.date_naive()).num_days().abs() < 7 {
+        local.format("%a %H:%M").to_string()
+    } else {
+        local.format("%-d %b %H:%M").to_string()
+    }
+}
+
+fn get_draft(store: &Store, id: &str) -> Result<Draft> {
+    repo::drafts::get(store, id)?.ok_or_else(|| RiddleError::not_found(format!("no draft {id}")))
+}
+
 pub struct CreateDraft;
 #[async_trait]
 impl Action for CreateDraft {
@@ -134,27 +448,22 @@ impl Action for CreateDraft {
         }
         draft.dig_id = dig.id.clone();
         draft.updated_at = ctx.services.clock.now();
-        let registry = ctx.services.require::<ProviderRegistry>()?;
-        let provider = registry.provider_for(&dig)?;
-        let outgoing = outgoing_from_draft(&ctx.services.stores.index(), &dig, &store, &draft)?;
-        match provider.create_draft(&outgoing).await {
-            Ok(pid) => draft.provider_id = Some(pid),
-            Err(e) if e.kind.is_transient() || e.kind == riddle_errors::ErrorKind::ProviderAuth => {
-                // The draft still exists locally; the provider copy follows on the next save.
-                rwarn!(
-                    Category::Actions,
-                    "draft {} kept locally; provider draft failed: {}",
-                    draft.id,
-                    e.kind.as_str()
-                );
-            }
-            Err(e) => return Err(e),
-        }
+        // A draft is created open: a schedule comes from `send_message`.
+        draft.send_at = None;
+        draft.sending = false;
+        // A forward carries the original's files by reference; a local
+        // path on a new draft is the user's composer only (§11).
+        check_sources(ctx, &draft.attachments)?;
+        crate::attachments::check_total(&draft, 0)?;
+        // The caller's words only; the quote, the signature and the plain
+        // part are Rust's (`compose::assemble_draft`).
+        let mut draft = crate::compose::assemble_draft(&dig, &store, draft)?;
+        mirror_draft(ctx, &dig, &store, &mut draft, true).await?;
         repo::drafts::upsert(&store, &draft)?;
         Ok(
             ActionResult::ok(serde_json::to_value(&draft)?, "Created a draft")
                 .with_affected(vec![EntityRef::new(EntityKind::Draft, &draft.id)])
-                .with_inputs(json!({"digId": dig.id, "draftId": draft.id}))
+                .with_inputs(json!({"digId": dig.id, "draftId": draft.id, "attachments": draft.attachments.len()}))
                 .with_undo(
                     json!({"digId": dig.id, "draftId": draft.id}),
                     "Delete draft",
@@ -166,6 +475,23 @@ impl Action for CreateDraft {
     }
 }
 
+/// A `Local` source on a draft or an attachment is the user's alone: an
+/// agent names files by reference to mail it read (`docs/DAILY_DRIVER_PLAN.md`
+/// §11). Checked before anything is stored or any pending row written.
+fn check_sources(ctx: &ActionContext, attachments: &[DraftAttachment]) -> Result<()> {
+    let user = matches!(ctx.principal, Principal::User | Principal::Cli);
+    if !user
+        && attachments
+            .iter()
+            .any(|a| matches!(a.source, DraftAttachmentSource::Local { .. }))
+    {
+        return Err(RiddleError::invalid(
+            "a local file path is accepted from you only; an agent attaches by reference (source.kind \"forwarded\" with messageId and attachmentId)",
+        ));
+    }
+    Ok(())
+}
+
 pub struct UpdateDraft;
 #[async_trait]
 impl Action for UpdateDraft {
@@ -175,34 +501,22 @@ impl Action for UpdateDraft {
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let (dig, store) = dig_and_store(ctx, &args)?;
         let mut draft: Draft = arg(&args, "draft")?;
-        let previous = repo::drafts::get(&store, &draft.id)?
-            .ok_or_else(|| RiddleError::not_found(format!("no draft {}", draft.id)))?;
+        let previous = get_draft(&store, &draft.id)?;
+        if previous.send_at.is_some() {
+            return Err(RiddleError::invalid(
+                "the draft is scheduled to send; cancel the send to edit it",
+            ));
+        }
         draft.dig_id = dig.id.clone();
         draft.provider_id = draft.provider_id.or(previous.provider_id.clone());
         draft.updated_at = ctx.services.clock.now();
-        let registry = ctx.services.require::<ProviderRegistry>()?;
-        let provider = registry.provider_for(&dig)?;
-        let outgoing = outgoing_from_draft(&ctx.services.stores.index(), &dig, &store, &draft)?;
-        let result = match &draft.provider_id {
-            Some(pid) => provider.update_draft(pid, &outgoing).await,
-            None => provider.create_draft(&outgoing).await,
-        };
-        match result {
-            Ok(pid) => draft.provider_id = Some(pid),
-            Err(e)
-                if e.kind.is_transient()
-                    || e.kind == riddle_errors::ErrorKind::ProviderAuth
-                    || e.kind == riddle_errors::ErrorKind::NotFound =>
-            {
-                rwarn!(
-                    Category::Actions,
-                    "draft {} updated locally; provider update failed: {}",
-                    draft.id,
-                    e.kind.as_str()
-                );
-            }
-            Err(e) => return Err(e),
-        }
+        draft.send_at = None;
+        draft.sending = false;
+        // Attachments change through their own Actions; a stale copy of
+        // the draft from the composer must not drop one.
+        draft.attachments = previous.attachments.clone();
+        let mut draft = crate::compose::assemble_draft(&dig, &store, draft)?;
+        mirror_draft(ctx, &dig, &store, &mut draft, false).await?;
         repo::drafts::upsert(&store, &draft)?;
         Ok(
             ActionResult::ok(serde_json::to_value(&draft)?, "Updated a draft")
@@ -228,8 +542,10 @@ impl Action for DeleteDraft {
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let (dig, store) = dig_and_store(ctx, &args)?;
         let id: String = arg(&args, "draftId")?;
-        let draft = repo::drafts::get(&store, &id)?
-            .ok_or_else(|| RiddleError::not_found(format!("no draft {id}")))?;
+        let draft = get_draft(&store, &id)?;
+        if draft.send_at.is_some() {
+            cancel_scheduled_job(ctx, &dig, &id);
+        }
         if let Some(pid) = &draft.provider_id {
             let registry = ctx.services.require::<ProviderRegistry>()?;
             if let Err(e) = registry.provider_for(&dig)?.delete_draft(pid).await {
@@ -243,12 +559,38 @@ impl Action for DeleteDraft {
             }
         }
         repo::drafts::remove(&store, &id)?;
+        forget_draft_keys(&store, &id);
+        if let Some(files) = ctx.services.get::<DraftFiles>() {
+            if let Err(e) = files.remove_draft(&id) {
+                riddle_observability::swallowed!(
+                    Category::Actions,
+                    "draft_files_remove",
+                    e,
+                    "files of deleted draft {} not removed",
+                    id
+                );
+            }
+        }
+        // The files went with the directory, so the restored draft keeps
+        // only what can still be resolved: the forwarded references.
+        let restorable = Draft {
+            provider_id: None,
+            send_at: None,
+            sending: false,
+            attachments: draft
+                .attachments
+                .iter()
+                .filter(|a| matches!(a.source, DraftAttachmentSource::Forwarded { .. }))
+                .cloned()
+                .collect(),
+            ..draft
+        };
         Ok(
             ActionResult::ok(json!({"deleted": true}), "Deleted a draft")
                 .with_affected(vec![EntityRef::new(EntityKind::Draft, &id)])
                 .with_inputs(json!({"digId": dig.id, "draftId": id}))
                 .with_undo(
-                    json!({"digId": dig.id, "draft": Draft { provider_id: None, ..draft }}),
+                    json!({"digId": dig.id, "draft": restorable}),
                     "Restore draft",
                 ),
         )
@@ -258,12 +600,394 @@ impl Action for DeleteDraft {
     }
 }
 
+/// The `source` argument of `add_draft_attachment`, parsed by hand so both
+/// spellings the clients use (`messageId`, `message_id`) are read.
+fn parse_source(args: &Value) -> Result<DraftAttachmentSource> {
+    let src = args
+        .get("source")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| RiddleError::invalid("missing argument 'source'"))?;
+    let kind = src.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let field = |a: &str, b: &str| -> Option<String> {
+        src.get(a)
+            .or_else(|| src.get(b))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    };
+    match kind {
+        "local" => Ok(DraftAttachmentSource::Local {
+            path: field("path", "path")
+                .ok_or_else(|| RiddleError::invalid("source.path is required for a local file"))?,
+        }),
+        "forwarded" => Ok(DraftAttachmentSource::Forwarded {
+            message_id: MessageId::from(
+                field("messageId", "message_id")
+                    .ok_or_else(|| RiddleError::invalid("source.messageId is required"))?,
+            ),
+            attachment_id: field("attachmentId", "attachment_id")
+                .ok_or_else(|| RiddleError::invalid("source.attachmentId is required"))?,
+        }),
+        _ => Err(RiddleError::invalid(
+            "source.kind must be \"local\" or \"forwarded\"",
+        )),
+    }
+}
+
+/// The principal check for `add_draft_attachment`, first in `preview` and
+/// in `execute`: a path from an agent is refused before a pending row
+/// could store it. (`confirmation_for` cannot refuse; the runtime calls
+/// `preview` before it writes the pending row, so this is early enough.)
+fn check_add_args(ctx: &ActionContext, args: &Value) -> Result<DraftAttachmentSource> {
+    let source = parse_source(args)?;
+    if matches!(source, DraftAttachmentSource::Local { .. })
+        && !matches!(ctx.principal, Principal::User | Principal::Cli)
+    {
+        return Err(RiddleError::invalid(
+            "a local file path is accepted from you only; an agent attaches by reference (source.kind \"forwarded\" with messageId and attachmentId)",
+        ));
+    }
+    Ok(source)
+}
+
+/// Attach a file to a draft: a local path (the user's composer or the
+/// CLI) copied into the draft files now, or a reference to an attachment
+/// of a message in the store (any principal), fetched when the draft is
+/// sent. `inline` marks an image the body references by `cid:`.
+pub struct AddDraftAttachment;
+#[async_trait]
+impl Action for AddDraftAttachment {
+    fn meta(&self) -> ActionMeta {
+        meta("add_draft_attachment", "Attach a file to a draft")
+            .mutating()
+            .reversible()
+            .risk(Risk::Low)
+            .confirm(ConfirmationPolicy::InPlaceUndo)
+            .autonomy(Autonomy::Act)
+            .build()
+    }
+    async fn preview(&self, ctx: &ActionContext, args: &Value) -> Result<Preview> {
+        let source = check_add_args(ctx, args)?;
+        let (dig, _) = dig_and_store(ctx, args)?;
+        let id: String = arg(args, "draftId")?;
+        let what = match &source {
+            DraftAttachmentSource::Local { .. } => "a file".to_string(),
+            DraftAttachmentSource::Forwarded { message_id, .. } => {
+                format!("an attachment of message {message_id}")
+            }
+        };
+        Ok(Preview {
+            summary: format!("Attach {what} to the draft"),
+            real_arguments: json!({"digId": dig.id, "draftId": id, "source": source}),
+        })
+    }
+    async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
+        let source = check_add_args(ctx, &args)?;
+        let (dig, store) = dig_and_store(ctx, &args)?;
+        let draft_id: String = arg(&args, "draftId")?;
+        let mut draft = get_draft(&store, &draft_id)?;
+        if draft.send_at.is_some() {
+            return Err(RiddleError::invalid(
+                "the draft is scheduled to send; cancel the send to change it",
+            ));
+        }
+        let inline: bool = opt(&args, "inline")?.unwrap_or(false);
+        let given_name: Option<String> = opt(&args, "filename")?;
+        let given_mime: Option<String> = opt(&args, "mimeType")?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let files = ctx.services.require::<DraftFiles>()?;
+        let attachment = match &source {
+            DraftAttachmentSource::Local { path } => {
+                let p = std::path::Path::new(path);
+                let meta = std::fs::metadata(p).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        RiddleError::not_found("no file at that path")
+                    } else {
+                        RiddleError::invalid(format!("the file cannot be read: {e}"))
+                    }
+                })?;
+                if !meta.is_file() {
+                    return Err(RiddleError::invalid("that path is not a file"));
+                }
+                crate::attachments::check_total(&draft, meta.len())?;
+                let filename = given_name.unwrap_or_else(|| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "attachment".into())
+                });
+                let mime_type = given_mime
+                    .unwrap_or_else(|| crate::attachments::guess_mime(&filename).to_string());
+                let size_bytes = files.store_file(&draft_id, &id, p)?;
+                DraftAttachment {
+                    id: id.clone(),
+                    inline_cid: inline.then(|| format!("{id}@riddle")),
+                    filename,
+                    mime_type,
+                    size_bytes,
+                    source: source.clone(),
+                }
+            }
+            DraftAttachmentSource::Forwarded {
+                message_id,
+                attachment_id,
+            } => {
+                let m = repo::messages::get(&store, &dig.id, message_id)?
+                    .ok_or_else(|| RiddleError::not_found(format!("message {message_id}")))?;
+                let meta = m
+                    .attachments
+                    .iter()
+                    .find(|a| a.provider_id.as_deref() == Some(attachment_id.as_str()))
+                    .ok_or_else(|| {
+                        RiddleError::not_found(format!(
+                            "message {message_id} has no attachment {attachment_id}"
+                        ))
+                    })?;
+                crate::attachments::check_total(&draft, meta.size_bytes)?;
+                DraftAttachment {
+                    id: id.clone(),
+                    inline_cid: inline.then(|| {
+                        meta.content_id
+                            .clone()
+                            .unwrap_or_else(|| format!("{id}@riddle"))
+                    }),
+                    filename: given_name.unwrap_or_else(|| meta.filename.clone()),
+                    mime_type: given_mime.unwrap_or_else(|| meta.mime_type.clone()),
+                    size_bytes: meta.size_bytes,
+                    source: source.clone(),
+                }
+            }
+        };
+        let size = attachment.size_bytes;
+        let filename = attachment.filename.clone();
+        draft.attachments.push(attachment.clone());
+        draft.updated_at = ctx.services.clock.now();
+        mirror_draft(ctx, &dig, &store, &mut draft, false).await?;
+        repo::drafts::upsert(&store, &draft)?;
+        rinfo!(
+            Category::Actions,
+            "draft {} attachment {} added ({}, {} bytes)",
+            draft_id,
+            id,
+            match source {
+                DraftAttachmentSource::Local { .. } => "local",
+                DraftAttachmentSource::Forwarded { .. } => "forwarded",
+            },
+            size
+        );
+        Ok(ActionResult::ok(
+            json!({"draft": draft, "attachment": attachment}),
+            format!(
+                "Attached {filename} ({})",
+                crate::attachments::human_bytes(size)
+            ),
+        )
+        .with_affected(vec![EntityRef::new(EntityKind::Draft, &draft_id)])
+        .with_inputs(
+            json!({"digId": dig.id, "draftId": draft_id, "attachmentId": id, "sizeBytes": size}),
+        )
+        .with_undo(
+            json!({"digId": dig.id, "draftId": draft_id, "attachmentId": id}),
+            "Remove it again",
+        ))
+    }
+    async fn undo(&self, ctx: &ActionContext, restore: Value) -> Result<ActionResult> {
+        RemoveDraftAttachment.execute(ctx, restore).await
+    }
+}
+
+/// Take a file off a draft. A local file's bytes stay in the draft files
+/// until the draft is sent or deleted, so Undo can put it back without a
+/// second copy; the sweep at boot and the send clear them.
+pub struct RemoveDraftAttachment;
+#[async_trait]
+impl Action for RemoveDraftAttachment {
+    fn meta(&self) -> ActionMeta {
+        meta("remove_draft_attachment", "Remove a file from a draft")
+            .mutating()
+            .reversible()
+            .risk(Risk::Low)
+            .confirm(ConfirmationPolicy::InPlaceUndo)
+            .autonomy(Autonomy::Act)
+            .build()
+    }
+    async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
+        let (dig, store) = dig_and_store(ctx, &args)?;
+        let draft_id: String = arg(&args, "draftId")?;
+        let attachment_id: String = arg(&args, "attachmentId")?;
+        let mut draft = get_draft(&store, &draft_id)?;
+        if draft.send_at.is_some() {
+            return Err(RiddleError::invalid(
+                "the draft is scheduled to send; cancel the send to change it",
+            ));
+        }
+        let removed = crate::attachments::find(&draft, &attachment_id)
+            .cloned()
+            .ok_or_else(|| {
+                RiddleError::not_found(format!("the draft has no attachment {attachment_id}"))
+            })?;
+        draft.attachments.retain(|a| a.id != attachment_id);
+        draft.updated_at = ctx.services.clock.now();
+        mirror_draft(ctx, &dig, &store, &mut draft, false).await?;
+        repo::drafts::upsert(&store, &draft)?;
+        rinfo!(
+            Category::Actions,
+            "draft {} attachment {} removed",
+            draft_id,
+            attachment_id
+        );
+        Ok(ActionResult::ok(
+            json!({"draft": draft, "attachment": removed}),
+            format!("Removed {} from the draft", removed.filename),
+        )
+        .with_affected(vec![EntityRef::new(EntityKind::Draft, &draft_id)])
+        .with_inputs(json!({"digId": dig.id, "draftId": draft_id, "attachmentId": attachment_id}))
+        .with_undo(
+            json!({"digId": dig.id, "draftId": draft_id, "attachment": removed}),
+            "Attach it again",
+        ))
+    }
+    async fn undo(&self, ctx: &ActionContext, restore: Value) -> Result<ActionResult> {
+        let (dig, store) = dig_and_store(ctx, &restore)?;
+        let draft_id: String = arg(&restore, "draftId")?;
+        let attachment: DraftAttachment = arg(&restore, "attachment")?;
+        let mut draft = get_draft(&store, &draft_id)?;
+        if crate::attachments::find(&draft, &attachment.id).is_some() {
+            return Ok(ActionResult::ok(
+                serde_json::to_value(&draft)?,
+                "The file is already on the draft",
+            ));
+        }
+        if matches!(attachment.source, DraftAttachmentSource::Local { .. }) {
+            let files = ctx.services.require::<DraftFiles>()?;
+            if !files.path(&draft_id, &attachment.id).is_file() {
+                return Err(RiddleError::invalid(
+                    "the file is no longer in the draft store; attach it again",
+                ));
+            }
+        }
+        crate::attachments::check_total(&draft, attachment.size_bytes)?;
+        let filename = attachment.filename.clone();
+        draft.attachments.push(attachment);
+        draft.updated_at = ctx.services.clock.now();
+        mirror_draft(ctx, &dig, &store, &mut draft, false).await?;
+        repo::drafts::upsert(&store, &draft)?;
+        Ok(ActionResult::ok(
+            serde_json::to_value(&draft)?,
+            format!("Attached {filename} again"),
+        )
+        .with_affected(vec![EntityRef::new(EntityKind::Draft, &draft_id)])
+        .with_inputs(json!({"digId": dig.id, "draftId": draft_id})))
+    }
+}
+
+/// The undo-send delay from the settings, in seconds; 0 when off or when
+/// no settings store is registered (a bare runtime in tests).
+fn undo_send_seconds(ctx: &ActionContext) -> u32 {
+    ctx.services
+        .get::<riddle_settings::SettingsStore>()
+        .map(|s| s.settings().compose.undo_send_seconds)
+        .unwrap_or(0)
+}
+
+/// Queue the durable send job for `send_at` and remember the Activity that
+/// scheduled it. Without a job queue (a bare runtime) the draft is marked
+/// and nothing sends: the app registers the queue at boot.
+fn schedule_job(
+    ctx: &ActionContext,
+    dig: &Dig,
+    store: &Store,
+    draft_id: &str,
+    send_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<JobId>> {
+    if let Err(e) = repo::sync_state::set(
+        store,
+        &keys::scheduled_by(draft_id),
+        ctx.activity_id.as_str(),
+    ) {
+        riddle_observability::swallowed!(
+            Category::Actions,
+            "draft_scheduled_by",
+            e,
+            "scheduling activity of draft {} not recorded",
+            draft_id
+        );
+    }
+    let Some(queue) = ctx.services.get::<riddle_jobs::JobQueue>() else {
+        rwarn!(
+            Category::Actions,
+            "no job queue: draft {} marked scheduled but nothing will send it",
+            draft_id
+        );
+        return Ok(None);
+    };
+    let id = queue.enqueue(
+        riddle_jobs::JobSpec::new(JobKind::SendScheduled, "Scheduled send")
+            .dig(dig.id.clone())
+            .payload(scheduled_payload(&dig.id, draft_id))
+            .due_at(send_at),
+    )?;
+    Ok(Some(id))
+}
+
+/// Cancel the queued job of a scheduled draft, if it is still queued.
+/// Bookkeeping: a job already running or gone is logged, not an error; the
+/// draft row says whether the send happened.
+fn cancel_scheduled_job(ctx: &ActionContext, dig: &Dig, draft_id: &str) {
+    let Some(queue) = ctx.services.get::<riddle_jobs::JobQueue>() else {
+        return;
+    };
+    if let Some(job) = queue.find_active(
+        JobKind::SendScheduled,
+        Some(&dig.id),
+        &scheduled_payload(&dig.id, draft_id),
+    ) {
+        if let Err(e) = queue.cancel(&job.id) {
+            rwarn!(
+                Category::Actions,
+                "scheduled send job {} for draft {} not cancelled: {}",
+                job.id,
+                draft_id,
+                e.kind.as_str()
+            );
+        }
+    }
+}
+
+/// Send a draft: now, or at `sendAt`, or after the undo-send delay for
+/// the user (`docs/DAILY_DRIVER_PLAN.md` §8). With a delay on, the delay is
+/// the confirmation: the Action is `InPlaceUndo` for the user and the
+/// Activity is undoable while the draft waits; `undo` is `cancel_send`.
+/// Everyone else (the Director, the CLI, the user with the delay off)
+/// gets the two-step confirmation whose preview shows the real
+/// recipients from the stored draft, not whatever the caller typed (§58
+/// control 4). The egress gate applies unchanged: an agent that read
+/// untrusted content needs approval with or without `sendAt`.
 pub struct SendMessage;
+
+impl SendMessage {
+    /// When the send is to happen, or `None` for now.
+    fn send_time(
+        ctx: &ActionContext,
+        args: &Value,
+    ) -> Result<(Option<chrono::DateTime<chrono::Utc>>, u32)> {
+        let now = ctx.services.clock.now();
+        let delay = if ctx.principal.is_user() {
+            undo_send_seconds(ctx)
+        } else {
+            0
+        };
+        let at = riddle_core::future_timestamp(args, "sendAt", now)?
+            .or_else(|| (delay > 0).then(|| now + chrono::Duration::seconds(delay as i64)));
+        Ok((at, delay))
+    }
+}
+
 #[async_trait]
 impl Action for SendMessage {
     fn meta(&self) -> ActionMeta {
         meta("send_message", "Send a draft")
             .mutating()
+            .reversible()
             .external()
             .risk(Risk::High)
             .confirm(ConfirmationPolicy::TwoStep)
@@ -271,102 +995,212 @@ impl Action for SendMessage {
             .egress()
             .build()
     }
+    fn confirmation_for(&self, ctx: &ActionContext, _args: &Value) -> ConfirmationPolicy {
+        if ctx.principal.is_user() && undo_send_seconds(ctx) > 0 {
+            ConfirmationPolicy::InPlaceUndo
+        } else {
+            ConfirmationPolicy::TwoStep
+        }
+    }
     async fn preview(&self, ctx: &ActionContext, args: &Value) -> Result<Preview> {
         let (dig, store) = dig_and_store(ctx, args)?;
         let id: String = arg(args, "draftId")?;
-        let draft = repo::drafts::get(&store, &id)?
-            .ok_or_else(|| RiddleError::not_found(format!("no draft {id}")))?;
-        let outgoing = outgoing_from_draft(&ctx.services.stores.index(), &dig, &store, &draft)?;
+        let draft = get_draft(&store, &id)?;
+        let outgoing =
+            outgoing_without_attachments(&ctx.services.stores.index(), &dig, &store, &draft)?;
         if outgoing.recipients().is_empty() {
             return Err(RiddleError::invalid("the draft has no recipients"));
         }
+        let (at, _) = Self::send_time(ctx, args)?;
         let names = |v: &[Address]| v.iter().map(|a| a.email.clone()).collect::<Vec<_>>();
-        Ok(Preview {
-            summary: format!(
-                "Send \"{}\" to {}",
+        let recipients = outgoing
+            .recipients()
+            .iter()
+            .map(|a| a.email.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = match args.get("sendAt").filter(|v| !v.is_null()).and(at) {
+            Some(t) => format!(
+                "Send \"{}\" to {recipients} at {}",
                 draft.subject,
-                outgoing
-                    .recipients()
-                    .iter()
-                    .map(|a| a.email.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                when_phrase(&ctx.services, &t)
             ),
+            None => format!("Send \"{}\" to {recipients}", draft.subject),
+        };
+        Ok(Preview {
+            summary,
             real_arguments: json!({
                 "digId": dig.id, "draftId": id, "from": outgoing.from.email,
                 "to": names(&outgoing.to), "cc": names(&outgoing.cc), "bcc": names(&outgoing.bcc),
                 "subject": outgoing.subject, "replyTo": outgoing.in_reply_to,
+                "sendAt": at, "attachments": draft.attachments.len(),
             }),
         })
     }
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let (dig, store) = dig_and_store(ctx, &args)?;
         let id: String = arg(&args, "draftId")?;
-        let draft = repo::drafts::get(&store, &id)?
-            .ok_or_else(|| RiddleError::not_found(format!("no draft {id}")))?;
-        let outgoing = outgoing_from_draft(&ctx.services.stores.index(), &dig, &store, &draft)?;
+        let mut draft = get_draft(&store, &id)?;
+        if let Some(at) = draft.send_at {
+            return Err(RiddleError::invalid(format!(
+                "the draft is already scheduled to send at {}",
+                when_phrase(&ctx.services, &at)
+            )));
+        }
+        let (at, delay) = Self::send_time(ctx, &args)?;
+        let Some(at) = at else {
+            let out = send_now(&ctx.services, ctx, &dig, &store, draft, None).await?;
+            let mut r = ActionResult::ok(
+                json!({"messageId": out.message_id, "threadProviderId": out.thread_provider_id}),
+                format!("Sent \"{}\"", out.subject),
+            )
+            .with_affected(vec![
+                EntityRef::new(EntityKind::Message, &out.message_id),
+                EntityRef::new(EntityKind::Draft, &id),
+            ])
+            .with_inputs(
+                json!({"digId": dig.id, "draftId": id, "recipients": out.recipients, "attachments": out.attachments}),
+            );
+            r.undo = UndoInfo::NotUndoable {
+                reason: "a sent message cannot be recalled".into(),
+            };
+            return Ok(r);
+        };
+        // Scheduled: the recipients and the From are checked now, so the
+        // job never finds a draft that cannot go.
+        let outgoing =
+            outgoing_without_attachments(&ctx.services.stores.index(), &dig, &store, &draft)?;
         if outgoing.recipients().is_empty() {
             return Err(RiddleError::invalid("the draft has no recipients"));
         }
-        let registry = ctx.services.require::<ProviderRegistry>()?;
-        let provider = registry.provider_for(&dig)?;
-        // Only through the provider: the provider's copy is the truth of what
-        // went out, so prefer sending the provider draft when one exists.
-        let sent = match &draft.provider_id {
-            Some(pid) => match provider.send_draft(pid).await {
-                Ok(s) => s,
-                Err(e) if e.kind == riddle_errors::ErrorKind::NotFound => {
-                    provider.send(&outgoing).await?
-                }
-                Err(e) => return Err(e),
-            },
-            None => provider.send(&outgoing).await?,
+        crate::attachments::check_total(&draft, 0)?;
+        draft.send_at = Some(at);
+        draft.sending = true;
+        draft.updated_at = ctx.services.clock.now();
+        repo::drafts::upsert(&store, &draft)?;
+        let job_id = schedule_job(ctx, &dig, &store, &id, at)?;
+        let explicit = args.get("sendAt").is_some_and(|v| !v.is_null());
+        let summary = if explicit || delay == 0 {
+            format!("Scheduled for {}", when_phrase(&ctx.services, &at))
+        } else {
+            format!("Sending in {delay} s")
         };
         rinfo!(
             Category::Actions,
-            "sent message {} in dig {} to {} recipients",
-            sent.provider_id,
+            "draft {} in dig {} scheduled to send at {} (job {:?})",
+            id,
             dig.id,
-            outgoing.recipients().len()
+            at.to_rfc3339(),
+            job_id
         );
-        repo::drafts::remove(&store, &id)?;
-        // Best effort: bring the sent copy in now so Thread State updates
-        // before the next poll. Sync will reconcile it anyway.
-        let message_id = MessageId::for_provider(&dig.id, &sent.provider_id);
-        if let Ok(m) = provider
-            .get_message(&sent.provider_id, crate::provider::Detail::Full)
-            .await
-        {
-            if let Err(e) = repo::messages::upsert(&store, &m) {
-                riddle_observability::swallowed!(
-                    Category::Actions,
-                    "sent_message_cache",
-                    e,
-                    "sent message {} not cached",
-                    message_id
-                );
-            } else {
-                ctx.services.emit(RiddleEvent::MessagesChanged {
-                    dig_id: dig.id.clone(),
-                    count: 1,
-                });
+        Ok(ActionResult::ok(
+            json!({"scheduled": true, "sendAt": at, "draftId": id, "jobId": job_id}),
+            summary,
+        )
+        .with_affected(vec![EntityRef::new(EntityKind::Draft, &id)])
+        .with_inputs(
+            json!({"digId": dig.id, "draftId": id, "recipients": outgoing.recipients().len(), "sendAt": at}),
+        )
+        .with_undo(json!({"digId": dig.id, "draftId": id}), "Undo send"))
+    }
+    /// Undo while the draft waits is `cancel_send`; once the job has sent,
+    /// the time it went is the answer.
+    async fn undo(&self, ctx: &ActionContext, restore: Value) -> Result<ActionResult> {
+        let (_dig, store) = dig_and_store(ctx, &restore)?;
+        let id: String = arg(&restore, "draftId")?;
+        match repo::drafts::get(&store, &id)? {
+            Some(d) if d.send_at.is_some() => CancelSend.execute(ctx, restore).await,
+            Some(_) => Err(RiddleError::invalid(
+                "the send was already cancelled; the draft is open",
+            )),
+            None => {
+                let sent_at = repo::sync_state::get(&store, &keys::sent_at(&id))?
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+                    .map(|t| t.with_timezone(&chrono::Utc));
+                match sent_at {
+                    Some(t) => Err(RiddleError::invalid(format!(
+                        "already sent at {}",
+                        when_phrase(&ctx.services, &t)
+                    ))),
+                    None => Err(RiddleError::not_found(format!("no draft {id}"))),
+                }
             }
         }
-        let mut r = ActionResult::ok(
-            json!({"messageId": message_id, "threadProviderId": sent.thread_provider_id}),
-            format!("Sent \"{}\"", draft.subject),
-        )
-        .with_affected(vec![
-            EntityRef::new(EntityKind::Message, &message_id),
-            EntityRef::new(EntityKind::Draft, &id),
-        ])
-        .with_inputs(
-            json!({"digId": dig.id, "draftId": id, "recipients": outgoing.recipients().len()}),
-        );
-        r.undo = UndoInfo::NotUndoable {
-            reason: "a sent message cannot be recalled".into(),
+    }
+}
+
+/// A scheduled send back to a draft: clears the time, cancels the job, and
+/// the composer can reopen it. Undo schedules it again for the same time.
+pub struct CancelSend;
+#[async_trait]
+impl Action for CancelSend {
+    fn meta(&self) -> ActionMeta {
+        meta("cancel_send", "Cancel a scheduled send; the draft reopens")
+            .mutating()
+            .reversible()
+            .risk(Risk::Low)
+            .confirm(ConfirmationPolicy::InPlaceUndo)
+            .autonomy(Autonomy::Act)
+            .build()
+    }
+    async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
+        let (dig, store) = dig_and_store(ctx, &args)?;
+        let id: String = arg(&args, "draftId")?;
+        let mut draft = get_draft(&store, &id)?;
+        let Some(was_at) = draft.send_at else {
+            return Err(RiddleError::invalid("the draft is not scheduled to send"));
         };
-        Ok(r)
+        cancel_scheduled_job(ctx, &dig, &id);
+        draft.send_at = None;
+        draft.sending = false;
+        draft.updated_at = ctx.services.clock.now();
+        repo::drafts::upsert(&store, &draft)?;
+        if let Err(e) = repo::sync_state::clear(&store, &keys::scheduled_by(&id)) {
+            riddle_observability::swallowed!(Category::Actions, "draft_scheduled_by", e);
+        }
+        rinfo!(
+            Category::Actions,
+            "scheduled send of draft {} in dig {} cancelled",
+            id,
+            dig.id
+        );
+        Ok(ActionResult::ok(
+            serde_json::to_value(&draft)?,
+            "Cancelled the send; the draft is open again",
+        )
+        .with_affected(vec![EntityRef::new(EntityKind::Draft, &id)])
+        .with_inputs(json!({"digId": dig.id, "draftId": id, "wasSendAt": was_at}))
+        .with_undo(
+            json!({"digId": dig.id, "draftId": id, "sendAt": was_at}),
+            "Schedule it again",
+        ))
+    }
+    async fn undo(&self, ctx: &ActionContext, restore: Value) -> Result<ActionResult> {
+        let (dig, store) = dig_and_store(ctx, &restore)?;
+        let id: String = arg(&restore, "draftId")?;
+        let at: chrono::DateTime<chrono::Utc> = arg(&restore, "sendAt")?;
+        if at <= ctx.services.clock.now() {
+            return Err(RiddleError::invalid(format!(
+                "{} has passed; send the draft again",
+                when_phrase(&ctx.services, &at)
+            )));
+        }
+        let mut draft = get_draft(&store, &id)?;
+        if draft.send_at.is_some() {
+            return Err(RiddleError::invalid("the draft is already scheduled"));
+        }
+        draft.send_at = Some(at);
+        draft.sending = true;
+        draft.updated_at = ctx.services.clock.now();
+        repo::drafts::upsert(&store, &draft)?;
+        schedule_job(ctx, &dig, &store, &id, at)?;
+        Ok(ActionResult::ok(
+            serde_json::to_value(&draft)?,
+            format!("Scheduled for {}", when_phrase(&ctx.services, &at)),
+        )
+        .with_affected(vec![EntityRef::new(EntityKind::Draft, &id)])
+        .with_inputs(json!({"digId": dig.id, "draftId": id, "sendAt": at}))
+        .with_undo(json!({"digId": dig.id, "draftId": id}), "Undo send"))
     }
 }
 
@@ -404,6 +1238,8 @@ impl Action for AddFixtureDig {
             disabled: false,
             history_days: None,
             mailbox: None,
+            aliases: vec![],
+            signature: None,
         };
         repo::digs::upsert(&index, &dig)?;
         let store = ctx.services.stores.dig(&dig.id)?;
@@ -902,7 +1738,10 @@ pub fn actions() -> Vec<Arc<dyn Action>> {
         Arc::new(CreateDraft),
         Arc::new(UpdateDraft),
         Arc::new(DeleteDraft),
+        Arc::new(AddDraftAttachment),
+        Arc::new(RemoveDraftAttachment),
         Arc::new(SendMessage),
+        Arc::new(CancelSend),
         Arc::new(AddFixtureDig),
         Arc::new(RemoveDig),
         Arc::new(UpdateDig),
@@ -927,9 +1766,14 @@ mod tests {
             Arc::new(RecordingSink::default()),
             BuildStamp::from_env_vars("0", None, None, None, "test"),
         ));
-        services.insert(Arc::new(ProviderRegistry::new(stores)));
+        let registry = Arc::new(ProviderRegistry::new(stores.clone()));
+        services.insert(registry.clone());
         services.insert(Arc::new(RefreshTriggers::new()));
         services.insert(Arc::new(riddle_credentials::Credentials::in_memory()));
+        services.insert(Arc::new(DraftFiles::temp()));
+        services.insert(Arc::new(AttachmentSourceHandle(Arc::new(
+            crate::attachments::RegistryAttachmentSource { stores, registry },
+        ))));
         let mut b = RuntimeBuilder::new(services);
         for a in actions() {
             b = b.register(a);
@@ -973,17 +1817,12 @@ mod tests {
         let rt = runtime();
         let dig = add_dig(&rt).await;
         let draft = Draft {
-            id: String::new(),
             dig_id: dig.id.clone(),
-            provider_id: None,
-            thread_id: None,
-            in_reply_to: None,
             to: vec![Address::new("priya@example.com", Some("Priya"))],
-            cc: vec![],
-            bcc: vec![],
             subject: "Numbers".into(),
             body_text: "Here they are.".into(),
             updated_at: chrono::Utc::now(),
+            ..Default::default()
         };
         let created: Draft = serde_json::from_value(
             rt.invoke_as_user("create_draft", json!({"digId": dig.id, "draft": draft}))

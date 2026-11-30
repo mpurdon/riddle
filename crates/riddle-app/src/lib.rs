@@ -9,7 +9,9 @@
 pub mod actions;
 pub mod ai;
 pub mod assemble;
+pub mod attachments;
 pub mod bridge;
+pub mod cadence;
 pub mod comparison;
 pub mod director_reads;
 pub mod dispatch;
@@ -18,6 +20,7 @@ pub mod engine;
 pub mod events;
 pub mod facts_refresh;
 pub mod live;
+pub mod mail_state;
 pub mod notify;
 pub mod ops;
 pub mod packs;
@@ -39,6 +42,9 @@ use std::sync::Arc;
 pub struct AppConfig {
     pub data_dir: Option<PathBuf>,
     pub config_dir: Option<PathBuf>,
+    /// Where fetched attachments live (`AppDirs::cache`); a temporary
+    /// directory for an in-memory app.
+    pub cache_dir: Option<PathBuf>,
     pub dev: bool,
     pub build: BuildStamp,
     pub keychain_service: String,
@@ -60,6 +66,7 @@ impl AppConfig {
         Self {
             data_dir: None,
             config_dir: None,
+            cache_dir: None,
             dev: true,
             build,
             keychain_service: "dev.codenaked.riddle.test".into(),

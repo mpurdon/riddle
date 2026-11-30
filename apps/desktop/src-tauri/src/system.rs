@@ -13,9 +13,12 @@
 //! Finds and Unresolved), never messages.
 //!
 //! On macOS 26 the notification plugin reports success and shows nothing
-//! (ARCHITECTURE.md, Notifications), so macOS notifications go through `osascript`.
-//! The title and body are passed as script arguments, never spliced into
-//! the script text.
+//! (ARCHITECTURE.md, Notifications), so macOS goes through the native
+//! `UNUserNotificationCenter` helper in `notifications`, which gives a click
+//! that opens the Find. A bare `tauri dev` binary has no bundle id and no
+//! centre, so there `osascript` still shows the banner (no click). The title
+//! and body are passed as script arguments, never spliced into the script
+//! text.
 
 use riddle_app::notify::notification_for;
 use riddle_core::RiddleEvent;
@@ -54,7 +57,8 @@ pub fn start(handle: AppHandle, app: Arc<riddle_app::App>, store: Arc<SettingsSt
                     Ok(RiddleEvent::FindCreated { find }) => {
                         let settings = store.settings();
                         if let Some((title, body)) = notification_for(&app, &settings, &find) {
-                            notify(&handle, &title, &body);
+                            let link = crate::notifications::find_link(&find.id);
+                            notify_link(&handle, &title, &body, Some(&link));
                         }
                         let _ = badge_tx.try_send(());
                     }
@@ -143,9 +147,20 @@ fn set_launch_at_login(handle: &AppHandle, on: bool) {
 /// Show a system notification. Failure is logged and swallowed: a missed
 /// notification never fails the work that produced it.
 pub fn notify(handle: &AppHandle, title: &str, body: &str) {
+    notify_link(handle, title, body, None);
+}
+
+/// Show a system notification that opens `link` (`riddle://find/<id>`,
+/// `riddle://message/<dig>/<id>`) when clicked, where the platform allows a
+/// click: the native macOS centre in a bundled build. Elsewhere the link is
+/// dropped and the banner alone is shown.
+pub fn notify_link(handle: &AppHandle, title: &str, body: &str, link: Option<&str>) {
     #[cfg(target_os = "macos")]
     {
         let _ = handle;
+        if crate::notifications::post(title, body, link) {
+            return;
+        }
         let (title, body) = (title.to_string(), body.to_string());
         // osascript takes a moment; keep it off the async runtime.
         std::thread::spawn(move || {
@@ -175,6 +190,7 @@ pub fn notify(handle: &AppHandle, title: &str, body: &str) {
     #[cfg(not(target_os = "macos"))]
     {
         use tauri_plugin_notification::NotificationExt;
+        let _ = link;
         if let Err(e) = handle
             .notification()
             .builder()

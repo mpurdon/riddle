@@ -69,6 +69,9 @@ export function buildDigs(): Dig[] {
       shadowStartedAt: daysAgo(21),
       disabled: false,
       createdAt: daysAgo(21),
+      // An alias learned from sent mail, and a signature set under Settings → Accounts: what the composer's From picker and Signature control show.
+      aliases: [{ email: 'mp@northwind.example', name: 'Matthew Purdon', source: 'derived' }],
+      signature: { html: '<p>Matthew Purdon<br>Northwind · Platform</p>', text: 'Matthew Purdon\nNorthwind · Platform' },
     },
     {
       id: DIG_PERSONAL,
@@ -82,6 +85,7 @@ export function buildDigs(): Dig[] {
       shadowStartedAt: daysAgo(40),
       disabled: false,
       createdAt: daysAgo(40),
+      aliases: [],
     },
     {
       id: DIG_CONSULTING,
@@ -95,6 +99,7 @@ export function buildDigs(): Dig[] {
       shadowStartedAt: daysAgo(2.4),
       disabled: false,
       createdAt: daysAgo(2.4),
+      aliases: [],
     },
   ]
 }
@@ -144,7 +149,7 @@ export interface MessageSpec {
   strata?: string[]
   findId?: string | null
   sent?: boolean
-  attachments?: { filename: string; mimeType: string; sizeBytes: number }[]
+  attachments?: { filename: string; mimeType: string; sizeBytes: number; contentId?: string }[]
   facts?: Partial<Facts>
   /** P(YES) per signal name; versions come from the registry's active version. */
   signals?: Record<string, number>
@@ -457,6 +462,8 @@ export function messageSpecs(): MessageSpec[] {
       text: 'Your hygienist appointment is on Thursday at 09:30 with Dr Amara.\n\nReply C to confirm or call 020 7946 0000 to reschedule.',
       hoursAgo: 9,
       labels: ['INBOX', 'CATEGORY_UPDATES'],
+      // The calendar part behind `hasCalendarPart`: the message page's invite card reads it through `parse_invite`.
+      attachments: [{ filename: 'invite.ics', mimeType: 'text/calendar', sizeBytes: 1_412 }],
       disposition: { kind: 'find', find_type: 'attend' },
       strata: ['People'],
       findId: 'find_attend_dentist',
@@ -846,9 +853,14 @@ export function messageSpecs(): MessageSpec[] {
       subject: 'Kitchen: revised quote and timeline',
       snippet: 'Revised quote attached with the island moved 40cm. Timeline slips one week because of the electrician.',
       text: 'Revised quote attached with the island moved 40cm. Timeline slips one week because of the electrician.\n\nDave',
+      html: '<p>Revised quote attached with the island moved 40cm. Timeline slips one week because of the electrician.</p><p><img src="cid:island-sketch@hearthbuilders.example" alt="Island sketch" width="24" height="24"> The sketch shows the new island position.</p><p>Dave</p>',
       hoursAgo: 2 * 24 + 8,
       labels: ['INBOX', 'CATEGORY_PERSONAL'],
-      attachments: [{ filename: 'kitchen-quote-v3.pdf', mimeType: 'application/pdf', sizeBytes: 402_112 }],
+      attachments: [
+        { filename: 'kitchen-quote-v3.pdf', mimeType: 'application/pdf', sizeBytes: 402_112 },
+        { filename: 'island-sketch.png', mimeType: 'image/png', sizeBytes: 2_140, contentId: 'island-sketch@hearthbuilders.example' },
+        { filename: 'island-photo.jpg', mimeType: 'image/jpeg', sizeBytes: 1_204_118 },
+      ],
       disposition: { kind: 'filed' },
       strata: ['Renovation', 'People'],
       facts: { senderDomain: 'hearthbuilders.example', senderInContacts: true, senderRepliedToBefore: true, directlyAddressed: true, hasAttachments: true, gmailCategory: 'personal', myLastReplyAt: ago(2 * 24) },
@@ -1442,7 +1454,7 @@ export function buildMessage(s: MessageSpec): Message {
       replyTo: s.facts?.replyToMismatch ? { email: `reply@${domain.replace('alerts', 'collect')}`, name: null } : null,
       authentication: auth,
     },
-    attachments: (s.attachments ?? []).map((a, i) => ({ filename: a.filename, mimeType: a.mimeType, sizeBytes: u64(a.sizeBytes), providerId: `att_${s.id}_${i}`, contentId: null })),
+    attachments: (s.attachments ?? []).map((a, i) => ({ filename: a.filename, mimeType: a.mimeType, sizeBytes: u64(a.sizeBytes), providerId: `att_${s.id}_${i}`, contentId: a.contentId ?? null })),
     sizeBytes: u64(s.text.length * 3 + 1800),
     isSent: !!s.sent,
     hasBody: true,
@@ -1800,6 +1812,7 @@ export function buildActivity(specs: MessageSpec[]): Activity[] {
       digId: null,
       traceId: null,
       undoes: null,
+      conversationId: 'conv_morning',
       createdAt: ago(1),
     },
     {
@@ -2107,6 +2120,13 @@ export function buildDrafts(): Draft[] {
       subject: 'Re: Fwd: Your Datadog contract renews on the 30th — confirm seats',
       bodyText: 'Let us drop to 36: 31 in use plus the two hires and headroom.\n\n',
       updatedAt: ago(19),
+      bodyHtml: '<p>Let us drop to 36: 31 in use plus the two hires and headroom.</p>',
+      plainText: false,
+      from: null,
+      signature: 'account',
+      attachments: [],
+      sendAt: null,
+      sending: false,
     },
   ]
 }
@@ -2136,6 +2156,8 @@ export function buildSettings(): Settings {
     installPacksOnFirstSync: true,
     launchAtLogin: false,
     closeToHide: true,
+    sync: { activeCadence: '10s', quietHours: { enabled: true, from: '23:00', to: '07:00' } },
+    compose: { markReadAfter: '1s', undoSendSeconds: 10 },
     comparison: {
       roster: ['us.anthropic.claude-haiku-4-5-20251001-v1:0', 'us.anthropic.claude-sonnet-4-6', 'us.anthropic.claude-opus-4-6-v1', 'us.anthropic.claude-haiku-5-5', 'us.openai.gpt-6-luna'],
       challengers: true,

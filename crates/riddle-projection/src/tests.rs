@@ -43,6 +43,8 @@ fn harness(mode: ProjectionMode) -> Harness {
         disabled: false,
         history_days: None,
         mailbox: None,
+        aliases: vec![],
+        signature: None,
     };
     repo::digs::upsert(&stores.index(), &dig).unwrap();
     let fixture = Arc::new(FixtureProvider::new(

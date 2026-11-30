@@ -4,13 +4,16 @@
 
 pub mod commands;
 pub mod events;
+pub mod idle;
 pub mod logging;
+pub mod notifications;
 pub mod paths;
 pub mod presence;
 pub mod state;
 pub mod system;
 
 use riddle_observability::{rinfo, Category};
+use std::sync::Arc;
 use tauri::Manager;
 
 pub fn run() {
@@ -40,6 +43,14 @@ pub fn run() {
             riddle_observability::install_panic_hook();
             let state = state::AppState::bootstrap(app.handle().clone(), dirs.clone(), profile)?;
             let stamp = state.build.clone();
+            // Before boot: `start_background` reads the signals once when the
+            // sync loop starts, and polls at the active cadence without them.
+            state
+                .app
+                .services
+                .insert(Arc::new(riddle_app::cadence::PresenceSource(Arc::new(
+                    idle::SystemSignals::new(),
+                ))));
             events::spawn_bridge(app.handle().clone(), state.app.clone());
             {
                 // Boot the core (settings, domains, AI, judge, jobs); the judge
@@ -106,6 +117,7 @@ pub fn run() {
                 let _ = w.set_title(&title);
             }
             presence::install(app.handle())?;
+            notifications::install(app.handle());
             Ok(())
         })
         .on_window_event(presence::on_window_event)

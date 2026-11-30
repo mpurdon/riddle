@@ -19,13 +19,13 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Bot, Check, Link2, Plus, RefreshCw, Send, ShieldAlert, X } from 'lucide-react'
 import type { ToolCall } from '@/bindings/ToolCall'
 import type { Turn } from '@/bindings/Turn'
-import { directorRetry, directorSend, getConversation, listConversations, listSuggestions, qk } from '@/lib/api'
+import { directorRetry, directorSend, getConversation, listActivity, listConversations, listSuggestions, qk } from '@/lib/api'
 import { cx, fmtMs, fmtRelative, fmtUsd, num } from '@/lib/format'
 import { levelShows, useLevel, useLlmConfigured, type UiLevel } from '@/lib/level'
 import { useDigContext } from '@/lib/queries'
 import { keysLabel } from '@/lib/shortcuts'
-import { useDirector } from '@/lib/stores'
-import { showError } from '@/lib/useAction'
+import { toast, useDirector } from '@/lib/stores'
+import { showError, useAction } from '@/lib/useAction'
 import { useShortcuts } from '@/lib/useShortcuts'
 import { Button } from '@/components/ui/Button'
 import { Chip } from '@/components/ui/Chip'
@@ -35,6 +35,7 @@ import { Tip } from '@/components/ui/Tooltip'
 import { ErrorCard } from '@/components/ErrorCard'
 import { PageHeader, useCopy } from '@/components/Bits'
 import { ProposalsPanel } from './ProposalsPanel'
+import { TurnActivity, rowsForTurn, undoTurn } from './TurnActivity'
 import { Resizable } from '@/components/Resizable'
 
 /**
@@ -135,6 +136,21 @@ export default function DirectorPage() {
   // What Riddle noticed, for the empty state only; it changes with Sift passes, not with focus.
   const hints = useQuery({ queryKey: qk.suggestions, queryFn: listSuggestions, enabled: !conversationId, staleTime: 5 * 60_000 })
   const conv = useQuery({ queryKey: conversationId ? qk.conversation(conversationId) : ['conversation', 'none'], queryFn: () => getConversation(conversationId!), enabled: !!conversationId })
+  // What the Director did in this conversation, for the rows under each turn; keyed under `activity` so an undo refetches it.
+  const activity = useQuery({ queryKey: [...qk.activity, 'conversation', conversationId ?? ''], queryFn: () => listActivity({ page: { cursor: null, limit: 200 } }), enabled: !!conversationId, staleTime: 15_000 })
+  const { run } = useAction()
+  const [undoingTurn, setUndoingTurn] = useState<number | null>(null)
+  const undoWholeTurn = async (index: number, rows: Parameters<typeof undoTurn>[0]) => {
+    if (undoingTurn !== null) return
+    setUndoingTurn(index)
+    try {
+      const r = await undoTurn(rows, (activityId) => run('undo_activity', { activityId }, { successToast: false, toastErrors: false }))
+      if (r.stoppedAt) toast(`Undid ${r.undone}; stopped at “${r.stoppedAt.row.summary}”`, { body: r.stoppedAt.reason, kind: r.undone ? 'warn' : 'error', ttlMs: 8000 })
+      else toast(r.undone === 1 ? 'Undid 1 action' : `Undid ${r.undone} actions`, { kind: 'success' })
+    } finally {
+      setUndoingTurn(null)
+    }
+  }
   const live = useDirector((s) => (conversationId ? s.live[conversationId] : undefined))
   const prefill = useDirector((s) => s.prefill)
   const prefillTitle = useDirector((s) => s.prefillTitle)
@@ -320,6 +336,9 @@ export default function DirectorPage() {
                     </div>
                   ) : null}
                   <Markdown text={t.content} />
+                  {t.role !== 'user' && conversationId && activity.data ? (
+                    <TurnActivity rows={rowsForTurn(turns, i, activity.data.items, conversationId)} busy={undoingTurn === i} onUndoTurn={() => void undoWholeTurn(i, rowsForTurn(turns, i, activity.data!.items, conversationId))} />
+                  ) : null}
                   {t.stoppedEarly && i === turns.length - 1 ? (
                     <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-line pt-2 text-2xs text-clay">
                       <span role="status">Stopped early: {t.stoppedEarly}.</span>

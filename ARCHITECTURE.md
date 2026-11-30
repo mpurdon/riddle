@@ -532,7 +532,7 @@ Riddle begins as a modular application rather than a collection of microservices
 Stack defaults, from `APPLICATION_FEATURES.md` §15:
 
 - Rust: tokio, rusqlite (bundled, FTS5, `bundled-sqlcipher` for encryption at rest), keyring with the `apple-native` and `windows-native` features, reqwest with rustls, serde, ts-rs.
-- Tauri plugins: log, window-state (minus VISIBLE), dialog, opener, updater, autostart, notification with a Swift helper on macOS 26.
+- Tauri plugins: log, window-state (minus VISIBLE), dialog, opener, updater, autostart, notification (on macOS the shell posts through `UNUserNotificationCenter` via objc2 instead; see Notifications).
 - Frontend: React 19, Zustand, Radix with Tailwind v4 and lucide, vitest, oxlint.
 - Strict CSP; minimal capabilities per window; credential commands guarded by `require_main`.
 
@@ -578,8 +578,8 @@ Multi-device:
 
 Notifications:
 
-- On macOS 26 the notification plugin's API reports success and shows nothing. Riddle ships a small Swift `UNUserNotificationCenter` helper, versioned by a hash of its inputs, with a Test Notification button in settings.
-- macOS gives no click callback; the next app activation within a short window claims the notification.
+- On macOS 26 the notification plugin's API reports success and shows nothing. Riddle posts through `UNUserNotificationCenter` itself (`apps/desktop/src-tauri/src/notifications.rs`) using the `objc2-user-notifications` bindings Tauri already builds: no Swift, no Xcode step, nothing in `build.rs`. Permission is asked once at launch. A notification carries its link (`riddle://find/<id>`; message and Director links are understood too) in `userInfo` and a thread id (`finds`, `messages`, `brief`) so macOS stacks them; the brief carries no link. A delegate takes the click, shows the main window and moves the hash router to the page (`/finds/<id>`, `/inbox/<dig>/<id>`, `/director/<id>`); a dismiss does nothing. Settings has a Test Notification button.
+- The centre exists only for a bundled app with a bundle identifier, and throws for a bare binary. `tauri dev` is a bare binary, so at launch the shell reads `NSBundle.mainBundle.bundleIdentifier`, logs the decision once at debug level, and with none falls back to `osascript`: the banner shows, a click does nothing. The daily build (`scripts/daily-build.sh`) is where the native path runs. Posting never fails the work that produced it: a centre error is logged with the request number and swallowed.
 - Only Finds above a priority threshold interrupt. Everything else waits in the Task Centre and the summary.
 
 Per-Dig status separates intent from delivery:

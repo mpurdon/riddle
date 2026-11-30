@@ -155,3 +155,6 @@ export interface MeshParseIssue {
   column?: number
   message: string
 }
+
+/** The invite card's data, parsed in Rust (`parse_invite`); `allDay` means the event was given as dates, so the card shows the day and no hour. */
+export type { Invite } from '@/bindings/Invite'

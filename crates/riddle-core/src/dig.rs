@@ -189,6 +189,59 @@ pub struct Dig {
     #[serde(default)]
     #[ts(optional)]
     pub mailbox: Option<MailboxEffect>,
+    /// Addresses this account can send as besides `email`. Learned from
+    /// sent mail by sync (`Derived`) and added by hand in `update_dig`
+    /// (`Manual`), which is also where a name is set.
+    #[serde(default)]
+    pub aliases: Vec<Alias>,
+    /// The account's signature, inserted into drafts at save time.
+    #[serde(default)]
+    #[ts(optional)]
+    pub signature: Option<Signature>,
+}
+
+impl Dig {
+    /// Whether `email` is this account's primary or one of its aliases:
+    /// the test a draft's `from` must pass.
+    pub fn can_send_as(&self, email: &str) -> bool {
+        self.email.eq_ignore_ascii_case(email)
+            || self
+                .aliases
+                .iter()
+                .any(|a| a.email.eq_ignore_ascii_case(email))
+    }
+}
+
+/// Where an alias came from. A derived one is refreshed by sync; a manual
+/// one is the user's and stays as they set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AliasSource {
+    Derived,
+    Manual,
+}
+
+/// An address the account can send as. Any `From:` on a message carrying
+/// `SENT` that is not the primary is one (Gmail only accepts configured
+/// send-as addresses), so no settings scope is needed to learn them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Alias {
+    pub email: String,
+    pub name: Option<String>,
+    pub source: AliasSource,
+}
+
+/// A signature in both parts, so the plain and the HTML part of a message
+/// carry the same words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Signature {
+    pub html: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

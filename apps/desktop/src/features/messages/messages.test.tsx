@@ -10,12 +10,15 @@ import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/re
 import { listMessages } from '@/lib/mocks/queries'
 import type { MockState } from '@/lib/mocks/state'
 import { dispositionLabel } from '@/lib/selectors'
+import { useComposer } from '@/lib/stores'
 import { YOUR_CORRECTIONS_MESH } from '@/features/rules/yourCorrections'
 import { mountApp } from '@/test/mountApp'
 import { SPOIL_VIEW_KEY } from './senderGroups'
 
 afterEach(() => {
   cleanup()
+  // The composer store outlives a mount; a reply opened by one test must not greet the next.
+  useComposer.getState().close()
   // The by-sender view is remembered per machine; a test that chose it must not choose for the next.
   localStorage.removeItem(SPOIL_VIEW_KEY)
   for (const k of Object.keys(localStorage)) if (k.startsWith('riddle.mailColumn.')) localStorage.removeItem(k)
@@ -52,6 +55,103 @@ describe('the Inbox list model', () => {
     expect(await screen.findByRole('button', { name: 'Archive 2 selected' })).toBeTruthy()
   })
 
+})
+
+describe('the fast actions on a list', () => {
+  const rowOf = (subject: string) => screen.getAllByRole('option').find((r) => r.textContent?.includes(subject))!
+  const labelsOf = (state: MockState, id: string) => state.messages.find((m) => m.id === id)!.labels
+
+  it('renders an unread row with the sender bold from its labels, and a read row regular', async () => {
+    const state = mountApp('#/inbox', (s) => {
+      const items = listMessages(s, { digId: null, filter: {}, page: firstPage }).items
+      s.messages.find((m) => m.id === items[1].id)!.labels.push('UNREAD')
+    })
+    const items = listMessages(state, { digId: null, filter: {}, page: firstPage }).items
+    await screen.findAllByRole('option')
+    const unread = rowOf(items[1].subject)
+    const read = rowOf(items[0].subject)
+    expect(unread.querySelector('[data-unread]')?.className).toContain('font-semibold')
+    expect(read.querySelector('[data-unread]')).toBeNull()
+    // The bold means unread, not Find: a Find that is read is regular and keeps its chip.
+    const find = items.find((m) => m.disposition?.kind === 'find' && !m.labels.includes('UNREAD'))!
+    expect(rowOf(find.subject).querySelector('[data-unread]')).toBeNull()
+    expect(within(rowOf(find.subject)).getByText(/^Find/)).toBeTruthy()
+  })
+
+  it('⇧U marks the cursor row unread and the toolbar button flips; ⇧I marks it read again', async () => {
+    const state = mountApp('#/inbox')
+    const items = listMessages(state, { digId: null, filter: {}, page: firstPage }).items
+    await screen.findAllByRole('option')
+    expect(await screen.findByRole('button', { name: 'Unread (cursor)' })).toBeTruthy()
+    fireEvent.keyDown(window, { key: 'U', shiftKey: true })
+    await waitFor(() => expect(labelsOf(state, items[0].id)).toContain('UNREAD'))
+    expect(await screen.findByText(/^Marked as unread/)).toBeTruthy()
+    expect(await screen.findByRole('button', { name: 'Read (cursor)' })).toBeTruthy()
+    expect(rowOf(items[0].subject).querySelector('[data-unread]')).toBeTruthy()
+    fireEvent.keyDown(window, { key: 'I', shiftKey: true })
+    await waitFor(() => expect(labelsOf(state, items[0].id)).not.toContain('UNREAD'))
+    expect(await screen.findByRole('button', { name: 'Unread (cursor)' })).toBeTruthy()
+  })
+
+  it('⇧S stars the cursor row, the star in the row unstars that row without moving the cursor', async () => {
+    const state = mountApp('#/inbox', (s) => {
+      const items = listMessages(s, { digId: null, filter: {}, page: firstPage }).items
+      s.messages.find((m) => m.id === items[1].id)!.labels.push('STARRED')
+    })
+    const items = listMessages(state, { digId: null, filter: {}, page: firstPage }).items
+    await screen.findAllByRole('option')
+    expect(await screen.findByRole('button', { name: 'Star (cursor)' })).toBeTruthy()
+    fireEvent.keyDown(window, { key: 'S', shiftKey: true })
+    await waitFor(() => expect(labelsOf(state, items[0].id)).toContain('STARRED'))
+    expect(await screen.findByRole('button', { name: 'Unstar (cursor)' })).toBeTruthy()
+    expect(within(rowOf(items[0].subject)).getByRole('button', { name: 'Starred; click to unstar' })).toBeTruthy()
+    fireEvent.click(within(rowOf(items[1].subject)).getByRole('button', { name: 'Starred; click to unstar' }))
+    await waitFor(() => expect(labelsOf(state, items[1].id)).not.toContain('STARRED'))
+    expect(rowOf(items[0].subject).getAttribute('aria-selected')).toBe('true')
+    expect(labelsOf(state, items[0].id)).toContain('STARRED')
+  })
+
+  it("Backspace moves the cursor row to Gmail's Trash with Undo, and the palette lists the same command", async () => {
+    const state = mountApp('#/inbox')
+    const items = listMessages(state, { digId: null, filter: {}, page: firstPage }).items
+    await screen.findAllByRole('option')
+    key('Backspace')
+    await waitFor(() => expect(labelsOf(state, items[0].id)).toContain('TRASH'))
+    expect(labelsOf(state, items[0].id)).not.toContain('INBOX')
+    expect(await screen.findByText(/^Trashed/)).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: 'Undo' }).length).toBeGreaterThan(0)
+    fireEvent.keyDown(window, { key: 'k', metaKey: true, ctrlKey: true })
+    const input = await screen.findByRole('combobox', { name: 'Command' })
+    fireEvent.change(input, { target: { value: 'trash' } })
+    expect(await screen.findByRole('option', { name: /Move to Gmail's Trash/ })).toBeTruthy()
+    fireEvent.change(input, { target: { value: 'reply to all' } })
+    expect(await screen.findByRole('option', { name: /Reply to all/ })).toBeTruthy()
+  })
+
+  it('Report spam under More marks the row Contamination and tells Gmail', async () => {
+    const state = mountApp('#/inbox')
+    const items = listMessages(state, { digId: null, filter: {}, page: firstPage }).items
+    await screen.findAllByRole('option')
+    const more = await screen.findByRole('button', { name: 'More actions' })
+    fireEvent.pointerDown(more, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(more)
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Report spam (cursor)' }))
+    await waitFor(() => expect(state.classifications.get(items[0].id)?.disposition?.kind).toBe('contamination'))
+    expect(labelsOf(state, items[0].id)).toContain('SPAM')
+    expect(await screen.findByText(/^Reported as spam/)).toBeTruthy()
+  })
+
+  it('a reads the cursor row into a reply to all', async () => {
+    const state = mountApp('#/inbox')
+    const items = listMessages(state, { digId: null, filter: {}, page: firstPage }).items
+    await screen.findAllByRole('option')
+    key('a')
+    await waitFor(() => expect(window.location.hash).toContain(`#/inbox/${items[0].digId}/${items[0].id}?reply=all`))
+    const composer = await screen.findByRole('dialog', { name: 'Composer' })
+    expect(within(composer).getByText('Reply')).toBeTruthy()
+    const draft = state.drafts[state.drafts.length - 1]
+    expect(draft.inReplyTo).toBe(items[0].id)
+  })
 })
 
 describe('the mail column', () => {
@@ -311,5 +411,36 @@ describe('Contamination review', () => {
     await screen.findAllByRole('option')
     expect(await screen.findByRole('button', { name: "Move to Gmail's Trash (cursor)…" })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Delete permanently/ })).toBeNull()
+  })
+
+  it("offers Not spam only for rows in Gmail's Spam, and it sends the row back to Sift", async () => {
+    // The fixture's Contamination carries Gmail's SPAM; the first row loses it, so the button can say why it is off.
+    const state = mountApp('#/contamination', (s) => {
+      const items = listMessages(s, { digId: null, filter: { disposition: 'contamination' }, page: firstPage }).items
+      const first = s.messages.find((m) => m.id === items[0].id)!
+      first.labels = first.labels.filter((l) => l !== 'SPAM')
+    })
+    const items = listMessages(state, { digId: null, filter: { disposition: 'contamination' }, page: firstPage }).items
+    const spam = items.findIndex((m) => m.labels.includes('SPAM'))
+    expect(spam).toBeGreaterThan(0)
+    await screen.findAllByRole('option')
+    expect(await screen.findByLabelText("None of these is in Gmail's Spam")).toBeTruthy()
+    for (let i = 0; i < spam; i++) key('j')
+    fireEvent.click(await screen.findByRole('button', { name: 'Not spam (cursor)' }))
+    await waitFor(() => expect(state.classifications.get(items[spam].id)?.disposition?.kind).toBe('unresolved'))
+    expect(state.messages.find((m) => m.id === items[spam].id)!.labels).not.toContain('SPAM')
+  })
+
+  it('previewing a Contamination row never marks it read', async () => {
+    const state = mountApp('#/contamination', (s) => {
+      const items = listMessages(s, { digId: null, filter: { disposition: 'contamination' }, page: firstPage }).items
+      s.messages.find((m) => m.id === items[0].id)!.labels.push('UNREAD')
+    })
+    const items = listMessages(state, { digId: null, filter: { disposition: 'contamination' }, page: firstPage }).items
+    await screen.findAllByRole('option')
+    const preview = screen.getByRole('complementary', { name: 'Preview' })
+    await waitFor(() => expect(preview.textContent).toContain(items[0].subject))
+    await new Promise((r) => setTimeout(r, 1200))
+    expect(state.messages.find((m) => m.id === items[0].id)!.labels).toContain('UNREAD')
   })
 })

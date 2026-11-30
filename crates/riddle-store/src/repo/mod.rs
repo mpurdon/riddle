@@ -2,6 +2,7 @@
 //! domain types from `riddle-core`. Keep SQL here and nowhere else.
 
 pub mod activities;
+pub mod attachment_cache;
 pub mod classifications;
 pub mod comparison;
 pub mod conversations;

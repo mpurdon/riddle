@@ -22,10 +22,15 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { History, ShieldCheck } from 'lucide-react'
+import type { ActiveCadence } from '@/bindings/ActiveCadence'
+import type { MarkReadAfter } from '@/bindings/MarkReadAfter'
+import type { QuietHours } from '@/bindings/QuietHours'
+import type { SyncSettings } from '@/bindings/SyncSettings'
 import type { UserProfile } from '@/bindings/UserProfile'
 import { privacyStatement, probeJudge, probeLlm, qk, updatePreview } from '@/lib/api'
 import { fmtUsd, plural } from '@/lib/format'
 import { levelShows, type UiLevel } from '@/lib/level'
+import { UNDO_SEND_CHOICES, undoSendLabel } from '@/lib/outgoing'
 import { useAllDigs, useDigs, useProfile, useSettings } from '@/lib/queries'
 import { judgeStateLine } from '@/lib/selectors'
 import type { JudgeSettings, LlmSettings, Settings } from '@/lib/types'
@@ -49,7 +54,7 @@ import { OptionCards } from './accounts/pieces'
 import { NotificationsSection } from './Notifications'
 import { PriorityCriteriaEditor } from '@/features/priority/PriorityCriteria'
 import { YourCorrections } from './rules/YourCorrections'
-import { NumberSetting, Probe, SecretField, Section, useDraft } from './shared'
+import { NumberSetting, Probe, SecretField, Section, TimeSetting, useDraft } from './shared'
 
 const SECTION_TAB: Record<string, string> = {
   digs: 'accounts',
@@ -151,6 +156,10 @@ export default function SettingsPage() {
             </div>
           </Section>
 
+          <Section id="sync" title="Checking for mail" description="How often Riddle asks for new mail while you are at the Mac. Away from it, checks slow down on their own: every minute after two minutes without input, every five once the display sleeps or half an hour passes, and every fifteen in quiet hours. Opening the window, Sync now, a send and a write-back always check at once.">
+            <SyncSection settings={s} save={save} />
+          </Section>
+
           <Section id="notifications" title="Notifications" description="How Riddle interrupts you. A brief at set times with a short allow-list that gets through at once, or a stream of every important Find as it is raised. Everything else waits in Finds and the Summary.">
             <NotificationsSection settings={s} save={save} />
           </Section>
@@ -215,6 +224,54 @@ export default function SettingsPage() {
           <div className="h-8" />
         </TabPanel>
       </Tabs>
+    </div>
+  )
+}
+
+const CADENCE_OPTIONS: { value: ActiveCadence; label: string }[] = [
+  { value: '10s', label: 'every 10 seconds' },
+  { value: '1m', label: 'every minute' },
+  { value: 'manual', label: 'only when I ask' },
+]
+const MARK_READ_OPTIONS: { value: MarkReadAfter; label: string }[] = [
+  { value: 'at_once', label: 'at once' },
+  { value: '1s', label: 'after 1 second' },
+  { value: '3s', label: 'after 3 seconds' },
+  { value: 'never', label: 'never' },
+]
+
+/** The poll cadence while you are here, the quiet hours, and the mark-read delay (DAILY_DRIVER_PLAN §3, §9). */
+function SyncSection({ settings: s, save }: { settings: Settings; save: (patch: Partial<Settings>) => void }) {
+  const sync = s.sync
+  const saveSync = (patch: Partial<SyncSettings>) => save({ sync: { ...sync, ...patch } })
+  const q = sync.quietHours
+  const saveQuiet = (patch: Partial<QuietHours>) => saveSync({ quietHours: { ...q, ...patch } })
+  const quietOff = q.enabled ? null : 'Turn quiet hours on first'
+  return (
+    <div className="flex max-w-3xl flex-col gap-3 text-sm">
+      <label className="flex flex-wrap items-center gap-2">
+        Check for mail while you are here
+        <Select label="Check for mail while you are here" value={sync.activeCadence} onChange={(v) => saveSync({ activeCadence: v as ActiveCadence })} options={CADENCE_OPTIONS} />
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-2">
+          <Switch checked={q.enabled} onChange={(enabled) => saveQuiet({ enabled })} label="Quiet hours" /> Quiet hours
+        </label>
+        <span className="text-ink-2">from</span>
+        <TimeSetting value={q.from} onCommit={(from) => saveQuiet({ from })} label="Quiet hours from" disabledReason={quietOff} className="w-28" />
+        <span className="text-ink-2">to</span>
+        <TimeSetting value={q.to} onCommit={(to) => saveQuiet({ to })} label="Quiet hours to" disabledReason={quietOff} className="w-28" />
+      </div>
+      <p className="-mt-2 text-xs text-clay">In that window Riddle checks every 15 minutes while you are not at the Mac. The notification brief keeps its own times.</p>
+      <label className="flex flex-wrap items-center gap-2">
+        Mark a message read after opening it
+        <Select label="Mark a message read after opening it" value={s.compose.markReadAfter} onChange={(v) => save({ compose: { ...s.compose, markReadAfter: v as MarkReadAfter } })} options={MARK_READ_OPTIONS} />
+      </label>
+      <label className="flex flex-wrap items-center gap-2">
+        Undo send
+        <Select label="Undo send" value={String(s.compose.undoSendSeconds)} onChange={(v) => save({ compose: { ...s.compose, undoSendSeconds: Number(v) } })} options={UNDO_SEND_CHOICES.map((n) => ({ value: String(n), label: undoSendLabel(n) }))} />
+      </label>
+      <p className="-mt-2 text-xs text-clay">After Send the message waits this long, and the toast's Undo brings it back. Off, Send asks first and shows the real recipients.</p>
     </div>
   )
 }

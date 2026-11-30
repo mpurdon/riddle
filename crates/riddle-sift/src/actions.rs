@@ -449,6 +449,9 @@ impl Action for MoveToSpoil {
             .autonomy(Autonomy::Act)
             .build()
     }
+    fn confirmation_for(&self, _ctx: &ActionContext, args: &Value) -> ConfirmationPolicy {
+        riddle_actions::bulk_confirmation(args, self.meta().confirmation)
+    }
     async fn preview(&self, _ctx: &ActionContext, args: &Value) -> Result<Preview> {
         let ids = message_ids(args)?;
         Ok(Preview {
@@ -488,6 +491,9 @@ impl Action for MarkContamination {
             .confirm(ConfirmationPolicy::InPlaceUndo)
             .autonomy(Autonomy::Trusted)
             .build()
+    }
+    fn confirmation_for(&self, _ctx: &ActionContext, args: &Value) -> ConfirmationPolicy {
+        riddle_actions::bulk_confirmation(args, self.meta().confirmation)
     }
     async fn preview(&self, _ctx: &ActionContext, args: &Value) -> Result<Preview> {
         let ids = message_ids(args)?;

@@ -45,4 +45,16 @@ describe('the shortcut table drives both the bindings and the help sheet', () =>
     expect(list).toEqual(expect.arrayContaining(['j', 'k', 'enter', 'x']))
     expect(shortcutsFor('global').find((s) => s.keys === '?')?.label).toMatch(/help/i)
   })
+  it('documents the fast message actions: reply all, read, unread, star and trash, with delete as a second trash key', () => {
+    const byId = Object.fromEntries(shortcutsFor('messages').map((s) => [s.id, s]))
+    expect(byId.reply_all.keys).toBe('a')
+    expect(byId.mark_read.keys).toBe('shift+i')
+    expect(byId.mark_unread.keys).toBe('shift+u')
+    expect(byId.star.keys).toBe('shift+s')
+    expect(byId.trash).toMatchObject({ keys: 'backspace', also: 'delete' })
+    // s stays snooze; the star took shift.
+    expect(byId.snooze_message.keys).toBe('s')
+    expect(keysLabel('backspace')).toEqual(['⌫'])
+    expect(keysLabel('shift+i')).toEqual(['⇧I'])
+  })
 })

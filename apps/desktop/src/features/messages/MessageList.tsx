@@ -15,10 +15,11 @@
  * answer changes (`layoutKey`).
  */
 import type { CSSProperties, ReactNode } from 'react'
-import { Paperclip, Send } from 'lucide-react'
+import { Paperclip, Send, Star } from 'lucide-react'
 import type { MessageSummary } from '@/bindings/MessageSummary'
 import { cx, fmtTime } from '@/lib/format'
 import { keyHint } from '@/lib/shortcuts'
+import { useAction } from '@/lib/useAction'
 import { DispositionChip, ImportanceChip, StrataChips } from '@/components/Bits'
 import { Chip } from '@/components/ui/Chip'
 import { senderOf } from '@/components/ThreadRow'
@@ -105,8 +106,15 @@ export interface MessageRowProps {
   style?: CSSProperties
 }
 
+/** Unread rows carry Gmail's label; the row's weight follows it, as every list in the plan does (§3). */
+export const isUnread = (m: Pick<MessageSummary, 'labels'>): boolean => m.labels.includes('UNREAD')
+export const isStarred = (m: Pick<MessageSummary, 'labels'>): boolean => m.labels.includes('STARRED')
+
 export function MessageRow(p: MessageRowProps) {
   const { m } = p
+  const { run } = useAction()
+  const unread = isUnread(m)
+  const starred = isStarred(m)
   return (
     <div
       role="option"
@@ -122,7 +130,8 @@ export function MessageRow(p: MessageRowProps) {
         <input type="checkbox" checked={p.checked} onChange={p.onToggle} onClick={(e) => e.stopPropagation()} aria-label={`Select ${m.subject}`} title={`Select or deselect (${keyHint('select')})`} className="shrink-0" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <span className={cx('w-40 shrink-0 truncate text-sm selectable', m.disposition?.kind === 'find' ? 'font-semibold' : 'font-medium')}>
+            {/* Unread: the sender bold, the subject regular, as Mimestream does. A Find's marker is its disposition chip below, not weight. */}
+            <span className={cx('w-40 shrink-0 truncate text-sm selectable', unread ? 'font-semibold text-ink' : 'font-normal')} data-unread={unread || undefined}>
               {m.isSent ? (
                 <span className="mr-1 inline-flex" role="img" aria-label="Sent by you" title="Sent by you">
                   <Send className="inline size-3 text-clay" aria-hidden />
@@ -131,7 +140,23 @@ export function MessageRow(p: MessageRowProps) {
               {m.isSent ? 'To: ' : ''}
               {senderOf(m)}
             </span>
-            <span className="min-w-0 flex-1 truncate text-sm selectable">{m.subject}</span>
+            <span className={cx('min-w-0 flex-1 truncate text-sm font-normal selectable', unread ? 'text-ink' : 'text-ink-2')}>{m.subject}</span>
+            {starred ? (
+              <button
+                type="button"
+                className="inline-flex shrink-0 rounded p-0.5 hover:bg-sand"
+                aria-label="Starred; click to unstar"
+                title={`Starred in Gmail; click to unstar (${keyHint('star')})`}
+                onClick={(e) => {
+                  // The star acts on this row alone and leaves the cursor where it is.
+                  e.stopPropagation()
+                  void run('star_messages', { digId: m.digId, messageIds: [m.id], starred: false }, { digId: m.digId })
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+                <Star className="size-3 fill-ochre text-ochre" aria-hidden />
+              </button>
+            ) : null}
             {m.hasAttachments ? (
               <span className="inline-flex shrink-0" role="img" aria-label="Has attachments" title="Has attachments">
                 <Paperclip className="size-3 text-clay" aria-hidden />

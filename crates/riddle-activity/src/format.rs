@@ -169,7 +169,20 @@ pub fn sentence(s: &Sentence) -> String {
         "resume_job" => format!("resumed {}", named(s, "job")),
         "arm_dev" => "armed the dev build".to_string(),
         "pin_place" => "pinned a place to the mail column".to_string(),
-        "mark_place_read" => format!("marked {} read", object(s, "message")),
+        "mark_place_read" | "mark_read" => format!("marked {} read", object(s, "message")),
+        "mark_unread" => format!("marked {} unread", object(s, "message")),
+        "star_messages" => format!(
+            "{} {}",
+            if s.to == Some("unstarred") {
+                "unstarred"
+            } else {
+                "starred"
+            },
+            object(s, "message")
+        ),
+        "move_to_trash" => format!("moved {} to Gmail's Trash", object(s, "message")),
+        "report_spam" => format!("reported {} as spam", object(s, "message")),
+        "not_spam" => format!("marked {} not spam", object(s, "message")),
         "unpin_place" => "unpinned a place from the mail column".to_string(),
         "set_mailbox_writes" => "changed what the dev build writes to the mailbox".to_string(),
         other => {

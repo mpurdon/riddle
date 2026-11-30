@@ -33,6 +33,7 @@ import { Select } from '@/components/ui/Select'
 import { HoldButton } from '@/components/confirm/HoldButton'
 import { useDraft } from '../shared'
 import { SignInProgress, useGmailSignIn } from './GoogleClient'
+import { SignatureEditor } from './SignatureEditor'
 import { AUTONOMY_OPTIONS, PRIVACY_OPTIONS, PROJECTION_OPTIONS, autonomyLabel, autonomyOf, cappedRules, gmailEffect, labelOf } from './model'
 import { Avatar, Block, OptionCards } from './pieces'
 
@@ -194,6 +195,10 @@ export function AccountDetail({ dig, settings, groups }: { dig: Dig; settings: S
 
       <Block title="Privacy" hint="What may leave this Mac when Riddle classifies this account's mail.">
         <OptionCards label="Privacy" options={PRIVACY_OPTIONS} value={dig.privacy} onChange={(v: PrivacyMode) => update({ privacy: v }, `${dig.name}: ${labelOf(PRIVACY_OPTIONS, v)}`)} />
+      </Block>
+
+      <Block title="Signature" hint="Added to drafts when they are saved, in both the formatted and the plain part.">
+        <SignatureEditor dig={dig} />
       </Block>
 
       <Block title="Group" hint="Meshes and Strata can be scoped to a group. An account belongs to at most one.">

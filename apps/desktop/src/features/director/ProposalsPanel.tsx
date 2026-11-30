@@ -13,15 +13,19 @@
  */
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Eye, MessageSquare, AlertTriangle } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
+import { Eye, MessageSquare, AlertTriangle, CheckCheck } from 'lucide-react'
 import type { PendingAction } from '@/bindings/PendingAction'
 import type { SimulationReport } from '@/bindings/SimulationReport'
-import { simulateMesh } from '@/lib/api'
+import { listActivity, qk, simulateMesh } from '@/lib/api'
 import { cx, fmtRelative } from '@/lib/format'
 import { usePending } from '@/lib/queries'
 import { keyHint } from '@/lib/shortcuts'
+import { toast } from '@/lib/stores'
 import { useAction } from '@/lib/useAction'
 import { useShortcuts } from '@/lib/useShortcuts'
+import { useComposerActions } from '@/features/messages/composer'
+import { SendCard, draftRef } from './SendCard'
 import { Button } from '@/components/ui/Button'
 import { Chip } from '@/components/ui/Chip'
 import { Input } from '@/components/ui/Field'
@@ -39,17 +43,55 @@ export interface MeshDraftState {
   meshName: string | null
 }
 
+/** The conversation a Director proposal belongs to; null for any other principal. */
+const conversationOf = (p: PendingAction): string | null => (p.principal.kind === 'director' ? p.principal.conversation_id : null)
+
+/**
+ * Apply every proposal of one turn in order, stopping at the first
+ * failure. The click is the approval for the batch: the Action layer still
+ * validates each pending id, and the first refusal ends the run.
+ */
+export async function applyInOrder(group: PendingAction[], apply: (p: PendingAction) => Promise<unknown>): Promise<{ applied: number; failed: PendingAction | null; error: unknown }> {
+  let applied = 0
+  for (const p of group) {
+    try {
+      await apply(p)
+      applied += 1
+    } catch (error) {
+      return { applied, failed: p, error }
+    }
+  }
+  return { applied, failed: null, error: null }
+}
+
 export function ProposalsPanel() {
   const pending = usePending()
   const nav = useNavigate()
   const { conversationId } = useParams()
   const { run, apply } = useAction()
+  const composer = useComposerActions()
   const items = pending.data ?? []
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [decliningId, setDecliningId] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [applyingAll, setApplyingAll] = useState(false)
   const [errors, setErrors] = useState<Record<string, unknown>>({})
   const selected = items.find((p) => p.id === selectedId) ?? null
+  // Who created each draft a send card names: the Director's drafts go with a decline, yours stay.
+  const hasSend = items.some((p) => p.action === 'send_message')
+  const creations = useQuery({ queryKey: [...qk.activity, 'create_draft'], queryFn: () => listActivity({ action: 'create_draft', page: { cursor: null, limit: 200 } }), enabled: hasSend, staleTime: 30_000 })
+  const directorAuthored = (draftId: string): boolean | null => {
+    if (!creations.data) return creations.error ? false : null
+    return creations.data.items.some((a) => a.actor === 'director' && a.affected.some((e) => e.kind === 'draft' && e.id === draftId))
+  }
+  // Apply all: the proposals of one conversation, this page's when it has them, oldest first.
+  const groups = new Map<string, PendingAction[]>()
+  for (const p of items) {
+    const c = conversationOf(p)
+    if (c) groups.set(c, [...(groups.get(c) ?? []), p])
+  }
+  const groupId = conversationId && (groups.get(conversationId)?.length ?? 0) >= 2 ? conversationId : ([...groups.entries()].find(([, g]) => g.length >= 2)?.[0] ?? null)
+  const group = groupId ? [...(groups.get(groupId) ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : []
 
   useEffect(() => {
     // A proposal that was applied or declined takes its selection with it.
@@ -65,7 +107,8 @@ export function ProposalsPanel() {
     setBusyId(p.id)
     clearError(p.id)
     try {
-      await apply(p, { successToast: 'Applied' })
+      // A Director send goes at once (TwoStep, never scheduled), so there is nothing to undo.
+      await apply(p, { successToast: p.action === 'send_message' ? 'Sent' : 'Applied', offerUndo: p.action === 'send_message' ? false : undefined })
     } catch (e) {
       fail(p.id, e)
     } finally {
@@ -94,10 +137,42 @@ export function ProposalsPanel() {
     }
   }
 
+  /** A send card's Decline: the proposal goes, and so does the draft when the Director wrote it. */
+  const declineSend = async (p: PendingAction) => {
+    if (busyId) return
+    setBusyId(p.id)
+    clearError(p.id)
+    const ref = draftRef(p)
+    try {
+      await run('dismiss_pending', { pendingId: p.id }, { toastErrors: false })
+      if (ref && directorAuthored(ref.draftId)) await run('delete_draft', { digId: ref.digId, draftId: ref.draftId }, { successToast: 'Declined; the Director’s draft was deleted', toastErrors: false })
+      else toast('Declined', { kind: 'success', body: ref ? 'Your draft is still in Drafts.' : undefined })
+    } catch (e) {
+      fail(p.id, e)
+    } finally {
+      setBusyId(null)
+    }
+  }
+  const applyAll = async () => {
+    if (applyingAll || busyId || !group.length) return
+    setApplyingAll(true)
+    const n = group.length
+    try {
+      const { applied, failed, error } = await applyInOrder(group, (p) => apply(p, { confirmWith: () => Promise.resolve(true), successToast: false, toastErrors: false }))
+      if (failed) {
+        fail(failed.id, error)
+        setSelectedId(failed.id)
+        toast(`Applied ${applied} of ${n}; stopped at “${failed.summary}”`, { kind: 'warn', ttlMs: 8000 })
+      } else toast(`Applied ${applied} of ${n}`, { kind: 'success' })
+    } finally {
+      setApplyingAll(false)
+    }
+  }
+
   useShortcuts('director', {
     proposal_apply: () => selected && void applyOne(selected),
-    proposal_adjust: () => selected && adjustOne(selected),
-    proposal_decline: () => selected && setDecliningId(selected.id),
+    proposal_adjust: () => selected && (selected.action === 'send_message' ? void composer.edit(selected) : adjustOne(selected)),
+    proposal_decline: () => selected && (selected.action === 'send_message' ? void declineSend(selected) : setDecliningId(selected.id)),
   })
 
   if (pending.error) {
@@ -113,11 +188,31 @@ export function ProposalsPanel() {
       <div className="mb-2 flex items-center gap-2 text-2xs font-semibold uppercase tracking-wide text-clay">
         <MessageSquare className="size-3" /> Proposals ({items.length})
         <span className="ml-auto font-normal normal-case tracking-normal">
-          Select a proposal, then <kbd>{keyHint('proposal_apply')}</kbd> Apply · <kbd>{keyHint('proposal_adjust')}</kbd> Adjust · <kbd>{keyHint('proposal_decline')}</kbd> Decline
+          Select a proposal, then <kbd>{keyHint('proposal_apply')}</kbd> Apply · <kbd>{keyHint('proposal_adjust')}</kbd> Adjust or Edit · <kbd>{keyHint('proposal_decline')}</kbd> Decline
         </span>
+        {group.length >= 2 ? (
+          <Button size="sm" icon={<CheckCheck />} busy={applyingAll} busyLabel="Applying…" disabledReason={busyId ? 'Finish the proposal in progress first' : null} onClick={() => void applyAll()} title={`Apply the ${group.length} proposals from this conversation in order, without asking again for each; stops at the first failure`}>
+            {`Apply all (${group.length})`}
+          </Button>
+        ) : null}
       </div>
       <ul className="flex flex-col gap-3">
-        {items.map((p) => (
+        {items.map((p) =>
+          p.action === 'send_message' ? (
+            <SendCard
+              key={p.id}
+              p={p}
+              selected={p.id === selectedId}
+              onSelect={() => setSelectedId(p.id)}
+              busy={busyId === p.id}
+              error={errors[p.id]}
+              directorAuthored={draftRef(p) ? directorAuthored(draftRef(p)!.draftId) : false}
+              onSend={() => void applyOne(p)}
+              onEdit={() => void composer.edit(p)}
+              onDecline={() => void declineSend(p)}
+              onOpenConversation={p.principal.kind === 'director' && p.principal.conversation_id !== conversationId ? () => nav(`/director/${(p.principal as { conversation_id: string }).conversation_id}`) : null}
+            />
+          ) : (
           <ProposalCard
             key={p.id}
             p={p}
@@ -133,7 +228,8 @@ export function ProposalsPanel() {
             onDeclineConfirm={(reason) => void declineOne(p, reason)}
             onOpenConversation={p.principal.kind === 'director' && p.principal.conversation_id !== conversationId ? () => nav(`/director/${(p.principal as { conversation_id: string }).conversation_id}`) : null}
           />
-        ))}
+          ),
+        )}
       </ul>
     </section>
   )

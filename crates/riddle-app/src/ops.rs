@@ -2,12 +2,29 @@
 //! sequence every client uses. Settings drive the AI and judge
 //! configuration; the job runner drives the engine; the Task Centre reads
 //! both.
+//!
+//! The sync loop in `start_background` polls at the adaptive cadence of
+//! `cadence.rs` (DAILY_DRIVER_PLAN §9): it re-reads the presence signals
+//! every few seconds and queues an `IncrementalSync` for every Dig when one
+//! is due, at once when input follows a slower state. A fixed 45-second
+//! tick ran the same all day and all night. Syncs the person causes stay
+//! event-driven: window focus and Sync now go through `refresh_now`; a sent
+//! message (its `send_message` Activity) and an outbox drain that applied
+//! writes queue a follow-up sync (`enqueue_follow_up_sync`), so the change
+//! and its echo reconcile together. The follow-up carries its own payload:
+//! the queue dedupes a job onto one of the same kind, Dig and payload still
+//! running, and the job asking is that running sync, which has listed.
 
 use crate::ai::AiConfig;
+use crate::cadence::{
+    poll_every, poll_state, snap_to_active, CadenceStatus, NoSignals, PollState, PresenceSignals,
+    PresenceSource, LOW_BATTERY_PCT,
+};
 use crate::domains::JudgeConfig;
 use crate::App;
 use async_trait::async_trait;
-use riddle_activity::{NoProviderCheck, RuntimeHandle, UndoEngine};
+use riddle_actions::ActionContext;
+use riddle_activity::{Entry, Ledger, NoProviderCheck, RuntimeHandle, UndoEngine};
 use riddle_core::*;
 use riddle_errors::Result;
 use riddle_jobs::{
@@ -53,12 +70,18 @@ impl BootStage {
     }
 }
 
+/// When this process booted, so the scheduled-send job can say a message
+/// was waiting while Riddle was closed.
+pub struct BootedAt(pub chrono::DateTime<chrono::Utc>);
+
 pub struct Ops {
     pub settings: Arc<SettingsStore>,
     pub queue: Arc<JobQueue>,
     pub runner: Arc<Runner>,
     pub undo: Arc<UndoEngine>,
     pub budget: Arc<UsageBudgetGate>,
+    /// The poll cadence the sync loop is in, and the follow-ups asked of it.
+    pub cadence: Arc<CadenceStatus>,
 }
 
 /// Presence of secrets, derived at read time and never stored (§12).
@@ -297,6 +320,7 @@ impl JobHandler for PassHandler {
         let cancel = CancelFlag::new();
         let dig_id = ctx.job.dig_id.clone();
         match self.kind {
+            JobKind::SendScheduled => self.app.run_scheduled_send(&ctx).await,
             JobKind::TemporalSift => {
                 let n = self.app.temporal_pass()?.len();
                 ctx.progress.report(n as u64, Some(n as u64), "temporal");
@@ -308,6 +332,18 @@ impl JobHandler for PassHandler {
                 let _ = self.app.stores.index().compact();
                 for (_, s) in self.app.stores.open_digs() {
                     let _ = s.compact();
+                }
+                // Fetched attachments beyond the cap go, least recently
+                // opened first; a failure here is a warning, not a failed job.
+                if let Err(e) = self
+                    .app
+                    .evict_attachment_cache(crate::attachments::CACHE_CAP_BYTES)
+                {
+                    rwarn!(
+                        Category::Jobs,
+                        "attachment cache not evicted: {}",
+                        e.kind.as_str()
+                    );
                 }
                 ctx.progress.report(pruned, Some(pruned), "pruned jobs");
                 Ok(JobOutcome::done())
@@ -360,6 +396,10 @@ impl JobHandler for PassHandler {
                         .record_sync_result(&dig.id, result.as_ref().err().map(|e| e.kind));
                     match result {
                         Ok(report) => {
+                            // The provider answered: the Task Centre's "heard".
+                            if let Some(ops) = self.app.services.get::<Ops>() {
+                                ops.cadence.heard(self.app.services.clock.now());
+                            }
                             if !report.complete && !ctx.cancel.is_cancelled() {
                                 // Pages left: Sift what has landed while the
                                 // next run lists; the token is in sync state.
@@ -436,13 +476,17 @@ impl JobHandler for PassHandler {
                         | JobKind::IncrementalSync
                         | JobKind::Sift
                 ) {
-                    if let Err(e) = self.app.projection_pass(&dig).await {
-                        rwarn!(
+                    match self.app.projection_pass(&dig).await {
+                        // Writes went out: a follow-up sync brings their
+                        // echo in with whatever else arrived (§9).
+                        Ok((applied, _)) if applied > 0 => self.app.enqueue_follow_up_sync(&dig),
+                        Ok(_) => {}
+                        Err(e) => rwarn!(
                             Category::Projection,
                             "projection on {} deferred: {}",
                             dig.id,
                             e.kind.as_str()
-                        );
+                        ),
                     }
                 }
                 self.app.refresh_dig_status(&dig.id);
@@ -501,6 +545,157 @@ impl WakeHook for Wake {
 }
 
 impl App {
+    /// The `SendScheduled` job (`docs/DAILY_DRIVER_PLAN.md` §8): the send
+    /// `send_message` would have done at once, when the draft's time comes.
+    /// Activity records it under the user with the scheduling Activity as
+    /// provenance; a job whose due time is before this boot was waiting
+    /// while Riddle was closed, and the row says so. A draft that is gone
+    /// or no longer scheduled was cancelled meanwhile: nothing to do. A
+    /// send that cannot go (no recipients, a file gone) reopens the draft
+    /// and fails the job so the Task Centre shows it; a provider that is
+    /// away is the runner's retry.
+    pub async fn run_scheduled_send(&self, ctx: &JobContext) -> Result<JobOutcome> {
+        let dig_id: DigId = serde_json::from_value(ctx.payload["digId"].clone())
+            .map_err(|_| riddle_errors::RiddleError::invalid("send job without digId"))?;
+        let draft_id = ctx.payload["draftId"]
+            .as_str()
+            .ok_or_else(|| riddle_errors::RiddleError::invalid("send job without draftId"))?
+            .to_string();
+        let dig = self.dig(&dig_id)?;
+        let store = self.stores.dig(&dig.id)?;
+        let Some(draft) = repo::drafts::get(&store, &draft_id)? else {
+            rinfo!(
+                Category::Actions,
+                "scheduled send of draft {} skipped: the draft is gone",
+                draft_id
+            );
+            return Ok(JobOutcome::done());
+        };
+        let Some(due) = draft.send_at else {
+            rinfo!(
+                Category::Actions,
+                "scheduled send of draft {} skipped: no longer scheduled",
+                draft_id
+            );
+            return Ok(JobOutcome::done());
+        };
+        let scheduled_by =
+            repo::sync_state::get(&store, &format!("draft_scheduled_by:{draft_id}"))?
+                .map(ActivityId::from);
+        let action_ctx = ActionContext {
+            services: self.services.clone(),
+            principal: Principal::User,
+            dig_id: Some(dig.id.clone()),
+            idempotency_key: None,
+            activity_id: ActivityId::new(),
+        };
+        ctx.progress.set_unit("bytes");
+        let reporter = ctx.progress.clone();
+        let progress = move |sent: u64, total: u64| {
+            if total > 0 {
+                reporter.report(sent, Some(total), "uploading");
+            }
+        };
+        let subject = draft.subject.clone();
+        let ledger = Ledger::new(
+            self.stores.index(),
+            self.events.clone(),
+            self.services.clock.clone(),
+        );
+        let waited = self
+            .services
+            .get::<BootedAt>()
+            .is_some_and(|b| ctx.job.due_at.unwrap_or(due) < b.0);
+        let when = riddle_mail::actions::when_phrase(&self.services, &due);
+        let provenance = Provenance {
+            mechanism: DecisionMechanism::User,
+            mesh_id: None,
+            mesh_version: None,
+            mesh_name: None,
+            trace_id: None,
+            note: Some(match &scheduled_by {
+                Some(id) => format!("Scheduled for {when} by Activity {id}"),
+                None => format!("Scheduled for {when}"),
+            }),
+        };
+        match riddle_mail::actions::send_now(
+            &self.services,
+            &action_ctx,
+            &dig,
+            &store,
+            draft,
+            Some(&progress),
+        )
+        .await
+        {
+            Ok(out) => {
+                let summary = if waited {
+                    "Sent 1 message that was waiting while Riddle was closed".to_string()
+                } else {
+                    format!("Sent \"{subject}\"")
+                };
+                let mut entry = Entry::new(Actor::User, "send_message", summary)
+                    .affected(vec![EntityRef::new(EntityKind::Message, &out.message_id)])
+                    .inputs(serde_json::json!({
+                        "digId": dig.id, "draftId": draft_id, "recipients": out.recipients,
+                        "attachments": out.attachments, "sendAt": due, "scheduledBy": scheduled_by,
+                    }))
+                    .provenance(provenance)
+                    .not_undoable("a sent message cannot be recalled")
+                    .dig(dig.id.clone());
+                if waited {
+                    entry = entry.why(format!("\"{subject}\" was due at {when}"));
+                }
+                if let Err(e) = ledger.append(entry) {
+                    swallowed!(
+                        Category::Actions,
+                        "scheduled_send_activity",
+                        e,
+                        "sent draft {} not recorded in Activity",
+                        draft_id
+                    );
+                }
+                self.enqueue_follow_up_sync(&dig);
+                Ok(JobOutcome::done())
+            }
+            Err(e) if e.kind.is_transient() || e.kind == riddle_errors::ErrorKind::ProviderAuth => {
+                rwarn!(
+                    Category::Actions,
+                    "scheduled send of draft {} deferred: {}",
+                    draft_id,
+                    e.kind.as_str()
+                );
+                Err(e)
+            }
+            Err(e) => {
+                // The draft reopens so the person can fix it and send again.
+                if let Ok(Some(mut d)) = repo::drafts::get(&store, &draft_id) {
+                    d.send_at = None;
+                    d.sending = false;
+                    if let Err(le) = repo::drafts::upsert(&store, &d) {
+                        swallowed!(Category::Actions, "scheduled_send_reopen", le);
+                    }
+                }
+                let entry = Entry::new(
+                    Actor::User,
+                    "send_message",
+                    format!("Scheduled send of \"{subject}\" failed; the draft is open again"),
+                )
+                .result(ActivityResult::Failed {
+                    error: e.message.clone(),
+                })
+                .inputs(serde_json::json!({ "digId": dig.id, "draftId": draft_id, "sendAt": due }))
+                .provenance(provenance)
+                .not_undoable("nothing was sent")
+                .dig(dig.id.clone());
+                if let Err(le) = ledger.append(entry) {
+                    swallowed!(Category::Actions, "scheduled_send_activity", le);
+                }
+                Err(e)
+            }
+        }
+    }
+
     pub fn attach_settings(self: &Arc<Self>) -> Result<Arc<SettingsStore>> {
         let presence: Arc<dyn SecretPresence> = Arc::new(Presence { app: self.clone() });
         let events: Arc<dyn EventSink> = self.events.clone();
@@ -558,6 +753,7 @@ impl App {
             JobKind::Projection,
             JobKind::TemporalSift,
             JobKind::Maintenance,
+            JobKind::SendScheduled,
         ] {
             runner.register(
                 kind,
@@ -568,6 +764,8 @@ impl App {
             );
         }
         let undo = Arc::new(UndoEngine::new(Arc::new(NoProviderCheck)));
+        self.services
+            .insert(Arc::new(BootedAt(self.services.clock.now())));
         self.services.insert(queue.clone());
         self.services.insert(undo.clone());
         self.services
@@ -591,6 +789,7 @@ impl App {
             runner,
             undo,
             budget,
+            cadence: Arc::new(CadenceStatus::default()),
         });
         self.services.insert(ops.clone());
         Ok(ops)
@@ -607,25 +806,93 @@ impl App {
         .start();
         let app = self.clone();
         let queue = ops.queue.clone();
+        let settings = ops.settings.clone();
+        let cadence = ops.cadence.clone();
+        // The shell registers the platform's signals before boot; without
+        // them (CLI, tests) the loop reads as Active and polls as it did.
+        let signals: Arc<dyn PresenceSignals> = self
+            .services
+            .get::<PresenceSource>()
+            .map(|p| p.0.clone())
+            .unwrap_or_else(|| Arc::new(NoSignals));
         tokio::spawn(async move {
-            let mut sync_tick = tokio::time::interval(std::time::Duration::from_secs(45));
             let mut temporal_tick = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
             let mut maintenance_tick =
                 tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            let mut prev: Option<PollState> = None;
+            let mut last_poll: Option<tokio::time::Instant> = None;
             loop {
-                tokio::select! {
-                    _ = sync_tick.tick() => {
-                        if let Ok(digs) = app.list_digs() {
-                            for d in digs {
-                                let _ = queue.enqueue(JobSpec::new(JobKind::IncrementalSync, format!("Sync {}", d.name)).dig(d.id.clone()));
+                let sync = settings.settings().sync;
+                let state = poll_state(signals.as_ref(), &sync, chrono::Local::now().time());
+                let every = poll_every(state, &sync, signals.on_battery_below(LOW_BATTERY_PCT));
+                cadence.set_state(state, every);
+                if prev != Some(state) {
+                    rinfo!(
+                        Category::Sync,
+                        "poll cadence {}: every {}",
+                        state.as_str(),
+                        every.map_or("never on its own".to_string(), |d| format!(
+                            "{}s",
+                            d.as_secs()
+                        ))
+                    );
+                }
+                let age = last_poll.map_or(std::time::Duration::MAX, |t| t.elapsed());
+                let snap = prev.is_some_and(|p| snap_to_active(p, state, age));
+                let due = snap || every.is_some_and(|e| age >= e);
+                if due {
+                    last_poll = Some(tokio::time::Instant::now());
+                    if let Ok(digs) = app.list_digs() {
+                        for d in digs {
+                            let mut spec =
+                                JobSpec::new(JobKind::IncrementalSync, format!("Sync {}", d.name))
+                                    .dig(d.id.clone());
+                            if snap {
+                                spec = spec.priority(Priority::Interactive);
                             }
+                            let _ = queue.enqueue(spec);
                         }
                     }
+                }
+                prev = Some(state);
+                // Sleep until the next poll is due, re-reading the signals at
+                // least every five seconds so a return from Away is seen.
+                let until_due = every.map_or(std::time::Duration::from_secs(5), |e| {
+                    e.saturating_sub(last_poll.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
+                });
+                let nap = until_due.clamp(
+                    std::time::Duration::from_millis(250),
+                    std::time::Duration::from_secs(5),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(nap) => {}
                     _ = temporal_tick.tick() => { let _ = queue.enqueue(JobSpec::new(JobKind::TemporalSift, "Temporal Sift")); }
                     _ = maintenance_tick.tick() => { let _ = queue.enqueue(JobSpec::new(JobKind::Maintenance, "Maintenance")); }
                 }
             }
         });
+        // A sent message wants its sent copy and the thread's state back
+        // from the provider: the send's Activity queues a follow-up sync.
+        {
+            let mut rx = self.events.subscribe();
+            let app = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(RiddleEvent::ActivityAppended { activity })
+                            if activity.action == "send_message"
+                                && activity.result == ActivityResult::Ok =>
+                        {
+                            if let Some(dig) = activity.dig_id.and_then(|id| app.dig(&id).ok()) {
+                                app.enqueue_follow_up_sync(&dig);
+                            }
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
         // Refresh requests from Actions (refresh_now, inject) become jobs. One
         // drain task for every Dig, looked up at request time, so an account
         // added after launch is refreshed like any other.
@@ -655,6 +922,24 @@ impl App {
             });
         }
         rinfo!(Category::Jobs, "background work started");
+    }
+
+    /// Queue an Interactive sync of the Dig after a send or an outbox drain
+    /// (§9), so the change and its echo reconcile together. Its own payload
+    /// keeps the queue from deduping it onto the sync that asked, which is
+    /// still running and has already listed; two follow-ups dedupe onto
+    /// each other. A follow-up that applies writes of its own does not
+    /// chain another (it would dedupe onto itself): the next poll
+    /// reconciles those.
+    pub fn enqueue_follow_up_sync(&self, dig: &Dig) {
+        if let Some(ops) = self.services.get::<Ops>() {
+            let _ = ops.queue.enqueue(
+                JobSpec::new(JobKind::IncrementalSync, format!("Sync {}", dig.name))
+                    .dig(dig.id.clone())
+                    .payload(serde_json::json!({ "followUp": true }))
+                    .priority(Priority::Interactive),
+            );
+        }
     }
 
     pub fn enqueue_catch_up_all(&self) {
@@ -853,6 +1138,7 @@ impl App {
         );
         tc.judge = self.judge_health();
         tc.llm = self.llm_health();
+        tc.polling = ops.cadence.snapshot();
         Ok(tc)
     }
 
@@ -883,6 +1169,7 @@ impl App {
             as_of: self.services.clock.now(),
             booting,
             boot_error,
+            polling: None,
         }
     }
 

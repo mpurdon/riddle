@@ -49,6 +49,8 @@ fn harness_with(count: u32, days: u32, history_days: Option<u32>, options: SyncO
         disabled: false,
         history_days,
         mailbox: None,
+        aliases: vec![],
+        signature: None,
     };
     repo::digs::upsert(&stores.index(), &dig).unwrap();
     repo::user_profile::put(
@@ -980,4 +982,66 @@ async fn refresh_now_asks_for_a_sync_of_the_dig_or_of_every_dig() {
         .unwrap();
     assert_eq!(all.result["heard"], true);
     assert_eq!(rx.try_recv().unwrap(), None, "no Dig named: every account");
+}
+
+#[tokio::test]
+async fn an_alias_is_learned_from_a_sent_message_and_offered_in_from() {
+    let h = harness(40);
+    let alias = Address::new("matt+billing@example.com", Some("Matt (billing)"));
+    for pid in ["sent-alias-1", "sent-alias-2"] {
+        let mut m = riddle_mail::fixture::blank_message(h.dig.id.as_str(), pid);
+        m.from = alias.clone();
+        m.to = vec![Address::new("priya@example.com", Some("Priya"))];
+        m.subject = "Invoice".into();
+        m.date = chrono::Utc::now() - chrono::Duration::days(1);
+        m.is_sent = true;
+        m.labels = vec!["SENT".into()];
+        h.fixture.insert_message(m);
+    }
+    let cancel = CancelFlag::new();
+    h.engine
+        .initial_sync(&mut no_progress(), &cancel)
+        .await
+        .unwrap();
+    let dig = repo::digs::get(&h.stores.index(), &h.dig.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dig.aliases,
+        vec![Alias {
+            email: "matt+billing@example.com".into(),
+            name: Some("Matt (billing)".into()),
+            source: AliasSource::Derived,
+        }],
+        "one alias, learned once, with the name the sent mail carried"
+    );
+    assert!(dig.can_send_as("MATT+billing@example.com"));
+    assert!(
+        !dig.can_send_as("priya@example.com"),
+        "a recipient is not an alias"
+    );
+    // Offered in From: a draft sent from the alias goes out as the alias.
+    let store = h.stores.dig(&h.dig.id).unwrap();
+    let draft = Draft {
+        to: vec![Address::new("priya@example.com", None)],
+        subject: "From the alias".into(),
+        body_text: "hello".into(),
+        from: Some(Address::new("matt+billing@example.com", None)),
+        ..Default::default()
+    };
+    let out =
+        riddle_mail::actions::outgoing_without_attachments(&h.stores.index(), &dig, &store, &draft)
+            .unwrap();
+    assert_eq!(out.from, alias);
+    let refused = riddle_mail::actions::outgoing_without_attachments(
+        &h.stores.index(),
+        &dig,
+        &store,
+        &Draft {
+            from: Some(Address::new("someone@else.example", None)),
+            ..draft
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refused.kind, riddle_errors::ErrorKind::Invalid);
 }

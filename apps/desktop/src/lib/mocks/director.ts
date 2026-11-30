@@ -9,7 +9,9 @@ import type { ToolCall } from '@/bindings/ToolCall'
 import type { PendingAction } from '@/bindings/PendingAction'
 import { emitMock } from '../events'
 import { plural, u64 } from '../format'
-import { iso } from './fixtures'
+import { ME, iso } from './fixtures'
+import { assembleDraft } from './compose'
+import type { Activity } from '@/bindings/Activity'
 import { err } from './queries'
 import { nextId, type MockState } from './state'
 import { MESH_GITHUB_V7 } from './fixtures'
@@ -161,7 +163,41 @@ function runScript(state: MockState, c: Conversation, message: string) {
       emitMock({ type: 'job_changed', job })
     }
     if (s.draft) {
-      state.drafts.push({ id: nextId(state, 'draft'), digId: 'dig_personal', providerId: null, threadId: 't_pers_jeep', inReplyTo: 'm_pers_adam_3', to: [{ email: 'adam.k@mechanics.example', name: 'Adam Kowalski' }], cc: [], bcc: [], subject: 'Re: Jeep brakes — what we found', bodyText: 'Hi Adam,\n\nLet us go with option A, the pads and caliper rebuild at £310. Thursday works; please order the parts.\n\nThanks,\nMatt', updatedAt: iso(new Date()) })
+      // As the core: the Director's create_draft runs (Low risk, Act), its Activity row carries the conversation, and the send after an untrusted read comes back as a proposal.
+      const draft = assembleDraft(state, 'dig_personal', { threadId: 't_pers_jeep', inReplyTo: 'm_pers_adam_3', to: [{ email: 'adam.k@mechanics.example', name: 'Adam Kowalski' }], subject: 'Re: Jeep brakes — what we found', bodyText: 'Hi Adam,\n\nLet us go with option A, the pads and caliper rebuild at £310. Thursday works; please order the parts.\n\nThanks,\nMatt' }, null)
+      state.drafts.push(draft)
+      const activity: Activity = {
+        id: nextId(state, 'act'),
+        actor: 'director',
+        action: 'create_draft',
+        summary: `Director created a draft: "${draft.subject}"`,
+        why: `You asked: "${message.slice(0, 80)}"`,
+        inputs: { digId: draft.digId, draftId: draft.id },
+        affected: [{ kind: 'draft', id: draft.id }],
+        result: { status: 'ok' },
+        provenance: { mechanism: 'director', meshId: null, meshVersion: null, meshName: null, traceId: null, note: `Director conversation: "${c.title}"` },
+        undo: { state: 'undoable', restore: { kind: 'draft_delete', draftId: draft.id }, label: 'Delete the draft' },
+        digId: draft.digId,
+        traceId: null,
+        undoes: null,
+        conversationId: c.id,
+        createdAt: iso(new Date()),
+      }
+      state.activity.unshift(activity)
+      emitMock({ type: 'activity_appended', activity })
+      const pending: PendingAction = {
+        id: nextId(state, 'pend'),
+        action: 'send_message',
+        args: { digId: draft.digId, draftId: draft.id },
+        realArguments: { digId: draft.digId, draftId: draft.id, from: ME[draft.digId]?.email ?? null, to: draft.to, cc: draft.cc, bcc: draft.bcc, subject: draft.subject, replyTo: draft.inReplyTo },
+        summary: `Send "${draft.subject}" to ${draft.to.map((a) => a.name ?? a.email).join(', ')}`,
+        confirmation: 'approval',
+        reason: 'The Director read mail in this task, so sending needs your approval',
+        principal: { kind: 'director', conversation_id: c.id, read_untrusted: true },
+        createdAt: iso(new Date()),
+      }
+      state.pending.set(pending.id, pending)
+      emitMock({ type: 'proposal_created', pending_id: pending.id, summary: pending.summary })
     }
     emitMock({ type: 'director_done', conversation_id: c.id, error: null })
   }

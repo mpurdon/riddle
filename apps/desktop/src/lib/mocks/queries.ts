@@ -30,6 +30,7 @@ import type { PackOffer } from '@/bindings/PackOffer'
 import type { RuleCheckRow } from '@/bindings/RuleCheckRow'
 import type { RuleSample } from '@/bindings/RuleSample'
 import type { Message } from '@/bindings/Message'
+import type { FetchedAttachment } from '@/bindings/FetchedAttachment'
 import type { MessageSummary } from '@/bindings/MessageSummary'
 import type { Page } from '@/bindings/Page'
 import type { PageRequest } from '@/bindings/PageRequest'
@@ -46,7 +47,7 @@ import type { DiagnosticsBundle } from '../types'
 import type { NamedList } from '@/bindings/NamedList'
 import { belowAct } from '@/features/settings/accounts/model'
 import { u64 } from '../format'
-import type { MessageFilter, TraceStats, UpdatePreview, LogLine } from '../types'
+import type { Invite, MessageFilter, TraceStats, UpdatePreview, LogLine } from '../types'
 import { evalExpr, evalMesh, MeshSyntaxError, parseMeshText, type EvalInput } from './dsl'
 import { buildFacts, DIG_WORK } from './fixtures'
 import type { MockState } from './state'
@@ -136,10 +137,21 @@ export function findTitleFor(state: MockState, messageId: string): string | null
 
 const byDateDesc = (a: Message, b: Message) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0)
 
+const HIDDEN_LABELS = ['TRASH', 'SPAM']
+
+/** Mail in Gmail's Trash or Spam stays out of a mail listing unless the label, the place or a review filter (by disposition) asks for it. */
+function asksForHidden(f: MessageFilter): boolean {
+  if (f.label && HIDDEN_LABELS.includes(f.label)) return true
+  if (f.place && HIDDEN_LABELS.some((l) => f.place === `mailbox:${l}` || f.place === `label:${l}`)) return true
+  return !!f.disposition || !!f.findType || !!f.shadowOnly || !!f.unclassifiedOnly
+}
+
 export function listMessages(state: MockState, args: { digId?: string | null; filter?: MessageFilter; page?: PageRequest }): Page<MessageSummary> {
   const f = args.filter ?? {}
+  const hiddenOk = asksForHidden(f)
   let items = state.messages.filter((m) => {
     if (args.digId && m.digId !== args.digId) return false
+    if (!hiddenOk && m.labels.some((l) => HIDDEN_LABELS.includes(l))) return false
     const c = state.classifications.get(m.id)
     if (f.unclassifiedOnly && c?.disposition) return false
     // The Shadow review list: only messages with a proposal, shown as the proposal.
@@ -209,6 +221,55 @@ export function getMessage(state: MockState, digId: string, messageId: string): 
   const m = state.messages.find((x) => x.id === messageId && x.digId === digId)
   if (!m) throw err('not_found', 'message not found')
   return m
+}
+
+/** A tiny orange PNG, the mock's stand-in for any image bytes. */
+export const MOCK_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAH0lEQVR42mM4UqFBFcQwatCoQaMGjRo0atCoQQNvEADygiEue8MJSQAAAABJRU5ErkJggg=='
+
+export const MOCK_ATTACHMENT_DIR = '/tmp/riddle-mock/attachments'
+
+/** `fetch_attachment`: a fake path under the mock cache; `cached` on the second call, like the real read. */
+export function fetchAttachment(state: MockState, digId: string, messageId: string, attachmentId: string): FetchedAttachment {
+  const m = getMessage(state, digId, messageId)
+  const a = m.attachments.find((x) => x.providerId === attachmentId)
+  if (!a) throw err('not_found', `attachment ${attachmentId}`)
+  const key = `${digId}/${messageId}/${attachmentId}`
+  const cached = state.fetchedAttachments.has(key)
+  state.fetchedAttachments.add(key)
+  return { messageId, attachmentId, filename: a.filename, mimeType: a.mimeType, sizeBytes: Number(a.sizeBytes), path: `${MOCK_ATTACHMENT_DIR}/${key}/${a.filename}`, cached }
+}
+
+/**
+ * `parse_invite`: the invitation in a message's `text/calendar` part. The
+ * fixture carries no iCalendar text, so the card's fields come from the
+ * message: the subject as the summary, the first deadline as the start,
+ * half an hour long, the sender as organiser, the account as an attendee
+ * who has not answered. Null for a message without a calendar part.
+ */
+export function parseInvite(state: MockState, digId: string, messageId: string): Invite | null {
+  const m = getMessage(state, digId, messageId)
+  if (!m.attachments.some((a) => a.mimeType.toLowerCase() === 'text/calendar')) return null
+  const spec = state.specs.get(m.id)
+  const startsAt = spec?.facts?.deadlines?.[0]?.at ?? m.date
+  const endsAt = new Date(new Date(startsAt).getTime() + 30 * 60_000).toISOString()
+  const me = m.to[0] ?? null
+  return {
+    method: 'REQUEST',
+    summary: m.subject.replace(/^(Reminder|Invitation):\s*/i, ''),
+    startsAt,
+    endsAt,
+    allDay: false,
+    location: spec?.facts?.senderDomain === 'brightsmile.example' ? 'BrightSmile Dental, 14 Harbour St' : null,
+    organizer: m.from,
+    attendees: me ? [me, m.from] : [m.from],
+    myStatus: 'NEEDS-ACTION',
+  }
+}
+
+/** `inline_images`: every part with a content id, as the same tiny PNG. */
+export function inlineImages(state: MockState, digId: string, messageId: string): Record<string, string> {
+  const m = getMessage(state, digId, messageId)
+  return Object.fromEntries(m.attachments.filter((a) => a.contentId).map((a) => [a.contentId!, MOCK_PNG]))
 }
 
 export function getThread(state: MockState, digId: string, threadId: string): Thread {
@@ -429,6 +490,7 @@ export function taskCentre(state: MockState): TaskCentre {
     judge: state.judgeHealth,
     llm: state.llmHealth,
     asOf: new Date().toISOString(),
+    polling: { state: 'active', everySeconds: 10, heardAt: new Date(Date.now() - 8_000).toISOString() },
   }
 }
 

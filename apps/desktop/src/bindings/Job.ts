@@ -10,4 +10,10 @@ export type Job = { id: JobId, kind: JobKind, priority: Priority, status: JobSta
 /**
  * Resume data; opaque to everyone but the job's runner.
  */
-checkpoint: unknown, cancellable: boolean, attempts: number, createdAt: string, startedAt: string | null, finishedAt: string | null, updatedAt: string, };
+checkpoint: unknown, cancellable: boolean, attempts: number, 
+/**
+ * Not before this time: a scheduled send waits in the queue until it
+ * is due, visible in the Task Centre with its time. `None` runs when
+ * the scheduler reaches it.
+ */
+dueAt?: string, createdAt: string, startedAt: string | null, finishedAt: string | null, updatedAt: string, };

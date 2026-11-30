@@ -15,10 +15,11 @@
  * opens what you can do with it: open it, pin it, mark it all read.
  */
 import { useState } from 'react'
-import { ChevronDown, ChevronRight, Inbox, Layers, Mails, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Send, Star, Tag } from 'lucide-react'
+import { ChevronDown, ChevronRight, Clock, Inbox, Layers, Mails, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Send, Star, Tag } from 'lucide-react'
 import type { MailPlace } from '@/bindings/MailPlace'
 import type { MailPlaces } from '@/bindings/MailPlaces'
 import { cx, fmtInt } from '@/lib/format'
+import { useScheduled } from '@/lib/queries'
 import { keyHint } from '@/lib/shortcuts'
 import { useAction } from '@/lib/useAction'
 import { Menu } from '@/components/ui/Menu'
@@ -57,7 +58,17 @@ function icon(row: MailPlace) {
   if (row.place === 'mailbox:INBOX') return <Inbox />
   if (row.place === 'mailbox:STARRED') return <Star />
   if (row.place === 'mailbox:SENT') return <Send />
+  if (row.place === OUTBOX) return <Clock />
   return row.kind === 'topic' ? <Layers /> : <Tag />
+}
+
+/** Riddle's own place for mail waiting to go (§8): under the mailboxes, only while something is scheduled. */
+export const OUTBOX = 'outbox'
+
+/** The Outbox as a row of the column; the count is what waits, shown as unread so it reads as something to know about. */
+function useOutboxRow(): MailPlace | null {
+  const n = useScheduled().data?.length ?? 0
+  return n ? { place: OUTBOX, kind: 'mailbox', name: 'Outbox', hasLabel: false, messages: n, unread: n, pinned: false } : null
 }
 
 function Count({ row }: { row: MailPlace }) {
@@ -107,7 +118,8 @@ function PlaceRow({ row, active, onPlace, depth = 0, label, twisty, pinnable = r
           trigger={<span aria-hidden className="pointer-events-none fixed size-px" style={{ left: at.x, top: at.y }} />}
           items={[
             { label: 'Open', onSelect: () => onPlace(row.place) },
-            { label: 'Mark all read', hint: row.unread ? fmtInt(row.unread) : undefined, hintKind: 'text', disabledReason: row.unread ? null : 'Nothing unread', onSelect: () => void run('mark_place_read', { place: row.place }) },
+            // The Outbox holds drafts, not mail with a read state.
+            ...(row.place === OUTBOX ? [] : [{ label: 'Mark all read', hint: row.unread ? fmtInt(row.unread) : undefined, hintKind: 'text' as const, disabledReason: row.unread ? null : 'Nothing unread', onSelect: () => void run('mark_place_read', { place: row.place }) }]),
             ...(pinnable ? [{ label: row.pinned ? 'Unpin' : 'Pin to the top', onSelect: pin }] : []),
           ]}
         />
@@ -150,11 +162,12 @@ export function MailColumn({ places, place, onPlace, slim, onSlim }: MailColumnP
   const [showEmpty, setShowEmpty] = usePref('showEmpty', false)
   const [closedList, setClosed] = usePref<string[]>('closed', [])
   const [allTopics, setAllTopics] = useState(false)
+  const outbox = useOutboxRow()
   const closed = new Set(closedList)
   const toggle = (name: string) => setClosed(closed.has(name) ? closedList.filter((n) => n !== name) : [...closedList, name])
 
   if (slim) {
-    const rows = places ? [...places.mailboxes, ...places.pinned] : []
+    const rows = places ? [...places.mailboxes, ...(outbox ? [outbox] : []), ...places.pinned] : []
     return (
       <nav aria-label="Mail places" className="flex w-11 shrink-0 flex-col items-center gap-0.5 border-r border-line bg-sand/30 py-2">
         <Tip text={`Expand the mail column (${keyHint('toggle_mail_column')})`} side="right">
@@ -191,6 +204,7 @@ export function MailColumn({ places, place, onPlace, slim, onSlim }: MailColumnP
           </Tip>
         </div>
         {places?.mailboxes.map((r) => <PlaceRow key={r.place} row={r} active={place === r.place} onPlace={onPlace} />)}
+        {outbox ? <PlaceRow row={outbox} active={place === OUTBOX} onPlace={onPlace} pinnable={false} /> : null}
 
         {places?.pinned.length ? (
           <>

@@ -51,9 +51,17 @@ tauri-plugin-notification = "2"
 
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 log.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
 chrono.workspace = true
 tauri-plugin-autostart = "2"
 
+# The native notification helper (src/notifications.rs): UNUserNotificationCenter
+# through the objc2 bindings Tauri already builds, so no Swift or Xcode step.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSString", "NSDictionary", "NSError", "NSObject", "NSValue", "NSThread"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotification", "UNNotificationSettings", "UNNotificationTrigger"] }
+block2 = "0.6"

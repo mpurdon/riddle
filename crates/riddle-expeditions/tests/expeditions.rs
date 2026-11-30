@@ -35,6 +35,8 @@ fn dig(id: &str, privacy: PrivacyMode) -> Dig {
         disabled: false,
         history_days: None,
         mailbox: None,
+        aliases: vec![],
+        signature: None,
     }
 }
 

@@ -124,3 +124,4 @@ Output tokens 1,083,416 (of which 650,721 estimated for subagents), fresh input 
 | 65 | feat(core): a privacy or terms notice from Updates or Promotions is Filed under Notifications (Core v6) | 22 | 15753 | 4406377 | 22 | 0 |
 | 66 | fix(ai): a Bedrock call that got no answer reloads the AWS profile, so a renewed SSO login reconnects without a restart | 11381 | 8279 | 1739336 | 19 | 0 |
 | 67 | feat(mail): right-click a place in the mail column to open it, pin it or mark it all read (mark_place_read) | 90 | 20899 | 4764694 | 36 | 0 |
+| 68 | feat: the daily driver: fast actions, files in and out, a rich composer, undo send and send later, adaptive polling, Mac polish, and the Director for all of it | 46912 | 1031609 | 167901803 | 676 | 9 |

@@ -12,6 +12,7 @@
  * page changed is not set at all, so nothing re-renders for nothing.
  */
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
+import type { Message } from '@/bindings/Message'
 import type { MessageSummary } from '@/bindings/MessageSummary'
 import type { Page } from '@/bindings/Page'
 import { qk } from './api'
@@ -62,6 +63,35 @@ export function dropMessageRows(qc: QueryClient, ids: ReadonlySet<string>): void
     // The total rides on the first page; the header reads it from there.
     next[0] = { ...next[0], total: lessTotal(next[0].total, gone) }
     return next
+  })
+}
+
+/**
+ * The Gmail labels an Action set on the rows it named: read state and the
+ * star. The row's weight (unread is bold) and its star follow `labels`, so
+ * a mark-read on open or a ⇧S drops or shows at once instead of after the
+ * lists refetch, which flashed the bold back for a beat.
+ */
+export function setLabelsOnRows(qc: QueryClient, ids: ReadonlySet<string>, change: { add?: string[]; remove?: string[] }): void {
+  const add = change.add ?? []
+  const remove = change.remove ?? []
+  if (!ids.size || (!add.length && !remove.length)) return
+  const next = (labels: string[]): string[] | null => {
+    const kept = labels.filter((l) => !remove.includes(l))
+    const merged = [...new Set([...kept, ...add])]
+    const same = merged.length === labels.length && merged.every((l, i) => l === labels[i])
+    return same ? null : merged
+  }
+  patchRows<MessageSummary>(qc, PAGED_MESSAGE_KEYS, (m) => {
+    if (!ids.has(m.id)) return m
+    const labels = next(m.labels)
+    return labels ? { ...m, labels } : m
+  })
+  // The open message too (`qk.message` is not under `messages`): the page's Read/Unread and Star buttons read its labels.
+  qc.setQueriesData<Message>({ queryKey: [qk.message('', '')[0]] }, (old) => {
+    if (!old || !ids.has(old.id)) return undefined
+    const labels = next(old.labels)
+    return labels ? { ...old, labels } : undefined
   })
 }
 

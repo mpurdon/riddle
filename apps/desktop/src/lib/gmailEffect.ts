@@ -22,7 +22,22 @@ export function mailboxName(provider: Dig['provider'], opts: { capital?: boolean
   return opts.capital && name.startsWith('the') ? `The${name.slice(3)}` : name
 }
 
-const MAILBOX_ACTIONS = new Set(['move_to_spoil', 'archive_messages', 'mark_contamination', 'restore_messages', 'set_disposition', 'label_messages', 'permanent_delete', 'snooze_messages'])
+const MAILBOX_ACTIONS = new Set([
+  'move_to_spoil',
+  'archive_messages',
+  'mark_contamination',
+  'restore_messages',
+  'set_disposition',
+  'label_messages',
+  'permanent_delete',
+  'snooze_messages',
+  'mark_read',
+  'mark_unread',
+  'star_messages',
+  'move_to_trash',
+  'report_spam',
+  'not_spam',
+])
 
 export function isMailboxAction(action: string): boolean {
   return MAILBOX_ACTIONS.has(action)
@@ -41,7 +56,21 @@ export function gmailEffectLine(action: string, args: Record<string, unknown>, c
   const held = ctx.dig.mailbox?.held === 'dev_unarmed' || (ctx.dev && !ctx.armed)
   if (held) return 'held: waits for you to send it (dev build)'
   const archives = projection === 'full'
+  const gmail = ctx.dig.provider !== 'fixture'
   switch (action) {
+    // The fast actions are Gmail's own labels, written whatever the archiving setting: they say what Gmail now shows.
+    case 'mark_read':
+      return `marked read in ${mailbox}`
+    case 'mark_unread':
+      return `marked unread in ${mailbox}`
+    case 'star_messages':
+      return `${args.starred === false ? 'unstarred' : 'starred'} in ${mailbox}`
+    case 'move_to_trash':
+      return gmail ? "moved to Gmail's Trash" : `moved to ${mailbox}'s Trash`
+    case 'report_spam':
+      return `reported as spam to ${mailbox}`
+    case 'not_spam':
+      return gmail ? "removed from Gmail's Spam" : `removed from ${mailbox}'s Spam`
     case 'archive_messages':
       return archives ? `archived in ${mailbox}` : 'Riddle only'
     case 'move_to_spoil':

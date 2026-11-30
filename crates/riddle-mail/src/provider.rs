@@ -111,6 +111,20 @@ pub struct HistoryPage {
     pub expired: bool,
 }
 
+/// A file going out with a message, bytes resolved (`DAILY_DRIVER_PLAN`
+/// §6). An `inline_cid` names the `cid:` the HTML part references; the
+/// builder puts such a part in `multipart/related` beside the body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub inline_cid: Option<String>,
+}
+
+/// Gmail's limit on a message's size, which the attachments dominate.
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
 /// What Riddle sends. The Action layer builds it from a `Draft` and the
 /// store, so the provider never needs to look anything up.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +140,8 @@ pub struct OutgoingMessage {
     /// RFC 5322 Message-ID of the message being replied to.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<OutgoingAttachment>,
 }
 
 impl OutgoingMessage {
@@ -136,7 +152,15 @@ impl OutgoingMessage {
             .chain(self.bcc.iter())
             .collect()
     }
+    /// Bytes of every attachment, the size the provider path is chosen by.
+    pub fn attachment_bytes(&self) -> u64 {
+        self.attachments.iter().map(|a| a.bytes.len() as u64).sum()
+    }
 }
+
+/// How far a send has got, for the toast on a large upload: bytes sent of
+/// bytes in all. Providers that send in one request report it once.
+pub type SendProgress<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentMessage {
@@ -181,7 +205,30 @@ pub trait MailProvider: Send + Sync {
     async fn delete_draft(&self, provider_draft_id: &str) -> Result<()>;
     async fn send_draft(&self, provider_draft_id: &str) -> Result<SentMessage>;
     async fn send(&self, message: &OutgoingMessage) -> Result<SentMessage>;
+    /// `send` with upload progress for a large message; the default sends
+    /// in one piece and reports it done.
+    async fn send_with_progress(
+        &self,
+        message: &OutgoingMessage,
+        progress: SendProgress<'_>,
+    ) -> Result<SentMessage> {
+        let sent = self.send(message).await?;
+        let total = message.attachment_bytes();
+        progress(total, total);
+        Ok(sent)
+    }
     async fn trash(&self, ids: &[String]) -> Result<()>;
+    /// The bytes of one attachment, decoded. `NotFound` when the message or
+    /// the part is gone at the provider.
+    async fn get_attachment(
+        &self,
+        _message_provider_id: &str,
+        _attachment_id: &str,
+    ) -> Result<Vec<u8>> {
+        Err(RiddleError::invalid(
+            "this provider does not serve attachments",
+        ))
+    }
     /// Provider-side search, when the provider has one.
     async fn search(&self, _query: &str, _max: u32) -> Result<Vec<MessageRef>> {
         Err(RiddleError::invalid(

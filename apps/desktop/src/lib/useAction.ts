@@ -18,7 +18,7 @@ import { confirmsImmediately, pendingFrom } from './confirm'
 import { fmtBy } from './format'
 import { gmailEffectLine, isMailboxAction } from './gmailEffect'
 import { isRiddleError, log, toRiddleError } from './ipc'
-import { addStrataToRows, dropMessageRows } from './refresh'
+import { addStrataToRows, dropMessageRows, setLabelsOnRows } from './refresh'
 import { dispositionLabel, errorAffordance, importanceLabel } from './selectors'
 import { toast, useConfirmQueue } from './stores'
 import type { DevInfo, Settings } from './types'
@@ -80,7 +80,7 @@ const DEFAULT_INVALIDATIONS: Record<string, QueryKey[]> = {
   dismiss_find: [qk.finds, qk.summary],
   snooze_find: [qk.finds, qk.summary],
   retype_find: [qk.finds],
-  undo_activity: [qk.activity, qk.messages, qk.finds, qk.summary, qk.meshes, qk.strata, qk.profile, qk.settings, qk.signals, qk.trustStats],
+  undo_activity: [qk.activity, qk.messages, qk.finds, qk.summary, qk.meshes, qk.strata, qk.profile, qk.settings, qk.signals, qk.trustStats, qk.allDrafts, qk.taskCentre],
   create_mesh: [qk.meshes],
   update_mesh: [qk.meshes],
   set_mesh_status: [qk.meshes],
@@ -100,7 +100,12 @@ const DEFAULT_INVALIDATIONS: Record<string, QueryKey[]> = {
   rename_stratum: [qk.strata, qk.messages],
   merge_strata: [qk.strata, qk.messages],
   create_stratum: [qk.strata],
-  send_message: [qk.messages, qk.finds, qk.summary],
+  // A send goes now or into the Outbox; the attachment Actions and cancel_send change the one draft and the Outbox's count.
+  send_message: [qk.messages, qk.finds, qk.summary, qk.allDrafts, qk.taskCentre],
+  cancel_send: [qk.allDrafts, qk.taskCentre],
+  add_draft_attachment: [qk.allDrafts],
+  remove_draft_attachment: [qk.allDrafts],
+  delete_draft: [qk.allDrafts],
   start_expedition: [qk.expeditions, qk.taskCentre],
   cancel_expedition: [qk.expeditions, qk.taskCentre],
   add_never_hidden: [qk.profile],
@@ -125,6 +130,13 @@ const DEFAULT_INVALIDATIONS: Record<string, QueryKey[]> = {
   pin_place: [qk.places],
   unpin_place: [qk.places],
   mark_place_read: [qk.places, qk.messages, qk.summary],
+  // The fast actions: read state and the star change the row and the mail column's counts; trash and spam also close a Find.
+  mark_read: [qk.messages, qk.places, qk.summary],
+  mark_unread: [qk.messages, qk.places, qk.summary],
+  star_messages: [qk.messages, qk.places, qk.summary, qk.priorityInbox],
+  move_to_trash: [qk.messages, qk.places, qk.summary, qk.finds],
+  report_spam: [qk.messages, qk.places, qk.summary, qk.finds],
+  not_spam: [qk.messages, qk.places, qk.summary, qk.finds],
   set_mailbox_writes: [qk.devArmed, qk.digs, qk.mailboxWrites],
   send_held_changes: [qk.mailboxWrites, qk.digs],
   discard_held_changes: [qk.mailboxWrites],
@@ -277,7 +289,14 @@ function effectSuffix(qc: ReturnType<typeof useQueryClient>, action: string, arg
 const SILENT = new Set(['create_draft', 'update_draft', 'refresh_now', 'test_signal', 'evaluate_signal', 'connect_gmail'])
 
 /** The verbs after which a message leaves the list it was acted on from. */
-const ROW_LEAVES = new Set(['archive_messages', 'move_to_spoil', 'mark_contamination', 'snooze_messages', 'restore_messages', 'permanent_delete'])
+const ROW_LEAVES = new Set(['archive_messages', 'move_to_spoil', 'mark_contamination', 'snooze_messages', 'restore_messages', 'permanent_delete', 'move_to_trash', 'report_spam', 'not_spam'])
+
+/** The verbs that set a Gmail label on the row without moving it: the row's weight and star read `labels`. */
+const LABEL_CHANGES: Record<string, (args: Record<string, unknown>) => { add?: string[]; remove?: string[] }> = {
+  mark_read: () => ({ remove: ['UNREAD'] }),
+  mark_unread: () => ({ add: ['UNREAD'] }),
+  star_messages: (args) => (args.starred === false ? { remove: ['STARRED'] } : { add: ['STARRED'] }),
+}
 
 /**
  * The in-place change to the paged message rows once an Action has run,
@@ -294,6 +313,7 @@ function patchRows(qc: QueryClient, action: string, affected: EntityRef[], args:
   if (!ids.size) return
   if (ROW_LEAVES.has(action)) dropMessageRows(qc, ids)
   else if (action === 'label_messages' && Array.isArray(args.strata)) addStrataToRows(qc, ids, args.strata.map(String))
+  else if (LABEL_CHANGES[action]) setLabelsOnRows(qc, ids, LABEL_CHANGES[action](args))
 }
 
 /**
@@ -354,6 +374,19 @@ function summaryFor(action: string, args: Record<string, unknown>): string | nul
       return count ? `Marked ${count} as Contamination` : 'Marked as Contamination'
     case 'restore_messages':
       return count ? `Restored ${count}` : 'Restored'
+    case 'mark_read':
+      return count ? `Marked ${count} as read` : 'Marked as read'
+    case 'mark_unread':
+      return count ? `Marked ${count} as unread` : 'Marked as unread'
+    case 'star_messages':
+      return args.starred === false ? (count ? `Unstarred ${count}` : 'Unstarred') : count ? `Starred ${count}` : 'Starred'
+    case 'move_to_trash':
+      // The effect suffix says where it went ("moved to Gmail's Trash"); the title stays short.
+      return count ? `Trashed ${count}` : 'Trashed'
+    case 'report_spam':
+      return count ? `Reported ${count} as spam` : 'Reported as spam'
+    case 'not_spam':
+      return count ? `${count} back from Spam` : 'Back from Spam'
     case 'set_disposition': {
       const d = args.disposition as Disposition | undefined
       if (d?.kind === 'find' && d.find_type === 'follow_up') return typeof args.dueAt === 'string' ? `Marked for follow-up by ${fmtBy(args.dueAt)}` : 'Marked for follow-up'
@@ -387,8 +420,7 @@ function summaryFor(action: string, args: Record<string, unknown>): string | nul
       return 'Mesh moved to Recently Deleted'
     case 'restore_mesh':
       return 'Mesh restored'
-    case 'send_message':
-      return 'Sent'
+    // send_message: the backend's sentence, since a send may go now ("Sent …") or into the Outbox ("Sending in 10 s").
     case 'save_settings':
       return 'Settings saved'
     case 'set_secret':

@@ -201,3 +201,21 @@ kbd {
 @media (prefers-reduced-motion: reduce) { .slide-in, .fade-in, .toast-in { animation: none; } }
 
 .hold-progress { transition: width 60ms linear; }
+
+/* The composer's editor and the signature editor (features/messages/RichEditor.tsx). The quote Rust
+   assembled sits behind "···" until opened; the placeholder is TipTap's convention. */
+.riddle-editor p { margin: 0; }
+.riddle-editor p + p { margin-top: .5em; }
+.riddle-editor ul, .riddle-editor ol { margin: .25em 0; padding-left: 1.5em; }
+.riddle-editor ul { list-style: disc; }
+.riddle-editor ol { list-style: decimal; }
+.riddle-editor a { color: var(--ochre); text-decoration: underline; }
+.riddle-editor code { font-family: var(--font-mono); font-size: .92em; background: var(--sand); border-radius: 3px; padding: 0 .25em; }
+.riddle-editor img { max-width: 100%; }
+.riddle-editor blockquote.riddle-quote { margin: .5em 0; padding-left: .75em; border-left: 2px solid var(--line); color: var(--ink-2); }
+.riddle-editor div.riddle_attribution { margin-top: .75em; color: var(--ink-2); font-size: .92em; }
+.riddle-editor div.riddle_signature { margin-top: 1em; }
+.riddle-editor p.is-editor-empty:first-child::before { content: attr(data-placeholder); color: var(--clay); float: left; height: 0; pointer-events: none; }
+
+/* An inline image on the way out is referenced by `cid:` until Rust sends it; the webview has no bytes for a draft file, so the editor shows a labelled box where it will be. */
+.riddle-editor img[src^="cid:"] { display: inline-block; min-width: 120px; min-height: 48px; padding: 4px 8px; border: 1px dashed var(--line); border-radius: 4px; background: var(--sand); color: var(--clay); font-size: 12px; line-height: 40px; vertical-align: middle; }
