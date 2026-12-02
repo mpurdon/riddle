@@ -339,6 +339,21 @@ pub enum RiddleEvent {
     ProposalResolved {
         pending_id: String,
     },
+    /// A proposal the person applied failed. The Director that made it may
+    /// repair it (`DirectorRepair` follows when it does).
+    ProposalFailed {
+        pending_id: String,
+        conversation_id: Option<crate::ids::ConversationId>,
+        summary: String,
+        kind: riddle_errors::ErrorKind,
+    },
+    /// The Director's repair of a failed proposal, as it goes.
+    DirectorRepair {
+        conversation_id: crate::ids::ConversationId,
+        /// The failed proposal's summary.
+        summary: String,
+        stage: RepairStage,
+    },
     ExpeditionChanged {
         expedition_id: crate::ids::ExpeditionId,
     },
@@ -347,6 +362,23 @@ pub enum RiddleEvent {
 
 impl RiddleEvent {
     pub const NAME: &'static str = "riddle://event";
+}
+
+/// Where the Director's repair of a failed proposal stands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+#[ts(export)]
+pub enum RepairStage {
+    /// The Director is working on a corrected proposal.
+    Started,
+    /// It made `count` new proposals, each marked as replacing the failed one.
+    Proposed { count: u32 },
+    /// It answered without a proposal: it explains in the conversation why
+    /// it cannot be fixed.
+    NoFix,
+    /// It did not try: the corrected proposal failed too, the Director was
+    /// busy, or the turn itself failed. The conversation says which.
+    NeedsYou { reason: String },
 }
 
 /// One rule's record: how often it decided, how often the user reversed it.

@@ -5,7 +5,8 @@
  * be undone (a send that went). The rows are matched to the turn by the
  * Activity ids its tool calls recorded, and, for rows the record ties to
  * the conversation without a tool call (an Action the Director ran through
- * a plan), by falling between the person's message and the next one.
+ * a plan), by falling between the person's message (or a notice from
+ * Riddle, which starts a repair turn) and the next one.
  */
 import { Undo2 } from 'lucide-react'
 import type { Activity } from '@/bindings/Activity'
@@ -18,18 +19,18 @@ import { Chip } from '@/components/ui/Chip'
 /** The Activity rows of the Director turn at `index`, newest first. */
 export function rowsForTurn(turns: Turn[], index: number, activity: Activity[], conversationId: string): Activity[] {
   const turn = turns[index]
-  if (!turn || turn.role === 'user') return []
+  if (!turn || turn.role === 'user' || turn.role === 'notice') return []
   const ids = new Set(turn.toolCalls.map((c) => c.activityId).filter((id): id is string => !!id))
   let start: string | null = null
   for (let i = index - 1; i >= 0; i -= 1) {
-    if (turns[i].role === 'user') {
+    if (turns[i].role === 'user' || turns[i].role === 'notice') {
       start = turns[i].createdAt
       break
     }
   }
   let end: string | null = null
   for (let i = index + 1; i < turns.length; i += 1) {
-    if (turns[i].role === 'user') {
+    if (turns[i].role === 'user' || turns[i].role === 'notice') {
       end = turns[i].createdAt
       break
     }

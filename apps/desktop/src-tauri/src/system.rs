@@ -62,6 +62,22 @@ pub fn start(handle: AppHandle, app: Arc<riddle_app::App>, store: Arc<SettingsSt
                         }
                         let _ = badge_tx.try_send(());
                     }
+                    // In the window the toast says it; a notification is for when Riddle is behind.
+                    Ok(RiddleEvent::DirectorRepair {
+                        conversation_id,
+                        stage,
+                        ..
+                    }) => {
+                        let focused = handle
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_focused().ok())
+                            .unwrap_or(false);
+                        if !focused {
+                            let (title, body) = riddle_app::notify::repair_notification(&stage);
+                            let link = format!("riddle://director/{conversation_id}");
+                            notify_link(&handle, &title, &body, Some(&link));
+                        }
+                    }
                     Ok(RiddleEvent::FindChanged { .. })
                     | Ok(RiddleEvent::SummaryChanged)
                     | Ok(RiddleEvent::MessageClassified { .. })

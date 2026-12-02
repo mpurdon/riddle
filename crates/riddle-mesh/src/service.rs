@@ -45,10 +45,24 @@ impl MeshService {
         Ok(n)
     }
 
+    /// The newest version of a Mesh. When nothing has that id but a Mesh is
+    /// named it, the error gives the id to use: the Director passed
+    /// "Government" for a meshId and the person saw only "mesh Government".
     pub fn latest(&self, id: &MeshId) -> Result<Mesh> {
-        repo::meshes::latest(&self.index, id)?
-            .map(read)
-            .ok_or_else(|| RiddleError::not_found(format!("mesh {id}")))
+        if let Some(m) = repo::meshes::latest(&self.index, id)? {
+            return Ok(read(m));
+        }
+        let named = self
+            .list(true)
+            .ok()
+            .and_then(|all| all.into_iter().find(|m| m.name.eq_ignore_ascii_case(&id.0)));
+        Err(RiddleError::not_found(match named {
+            Some(m) => format!(
+                "no Mesh has the id {id}; the Mesh named {} has the id {}",
+                m.name, m.id
+            ),
+            None => format!("no Mesh has the id {id}"),
+        }))
     }
 
     pub fn get(&self, id: &MeshId, version: u32) -> Result<Mesh> {

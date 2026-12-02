@@ -530,7 +530,22 @@ impl ToolLoop {
                     confirmed: false,
                     pending_id: None,
                 };
-                match self.runtime.invoke(inv).await {
+                // A call that left out a required argument never reaches
+                // the Action (a digId the scope supplies is not missing).
+                let missing: Vec<&str> = crate::tools::missing_required(action.as_str(), args)
+                    .into_iter()
+                    .filter(|k| !(*k == "digId" && inv.dig_id.is_some()))
+                    .collect();
+                let result = if missing.is_empty() {
+                    self.runtime.invoke(inv).await
+                } else {
+                    Err(RiddleError::invalid(format!(
+                        "missing argument{} {}",
+                        if missing.len() == 1 { "" } else { "s" },
+                        missing.join(", ")
+                    )))
+                };
+                match result {
                     Ok(outcome) => {
                         call.ok = true;
                         call.activity_id = outcome.activity_id.clone();

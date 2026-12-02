@@ -20,6 +20,7 @@ import { useBanners, useDirector, useEventLog, usePipeline, toast } from './stor
 import type { RiddleEvent } from '@/bindings/RiddleEvent'
 import type { TaskCentre } from '@/bindings/TaskCentre'
 import { num } from './format'
+import { repairToast } from './repair'
 
 export const EVENT_NAME = 'riddle://event'
 
@@ -190,9 +191,20 @@ export function handleEvent(qc: QueryClient, e: RiddleEvent): void {
       break
     case 'proposal_created':
     case 'proposal_resolved':
+    case 'proposal_failed':
       // The event is a signal; the proposals themselves come from list_pending.
       inv(qk.pending)
       break
+    case 'director_repair': {
+      // The repair's notice and answer land in the conversation; the new card in Proposals.
+      inv(qk.pending)
+      inv(qk.conversation(e.conversation_id))
+      inv(qk.conversations)
+      const t = repairToast(e.summary, e.stage)
+      const id = e.conversation_id
+      toast(t.title, { body: t.body, kind: t.kind, ttlMs: 10_000, action: { label: 'Open', onClick: () => void (window.location.hash = `#/director/${id}`) } })
+      break
+    }
     case 'expedition_changed':
       inv(qk.expeditions)
       inv(qk.expedition(e.expedition_id))

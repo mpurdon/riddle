@@ -464,6 +464,7 @@ mod tests {
                 read_untrusted: true,
             },
             created_at: now,
+            revises: None,
         };
         riddle_store::repo::pending::put_pending(&index, &pending).unwrap();
         let out = s

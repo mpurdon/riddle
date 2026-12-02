@@ -315,7 +315,9 @@ export default function DirectorPage() {
           ) : null}
           <div className="flex flex-col gap-4">
             {turns.map((t, i) =>
-              t.failure && i === turns.length - 1 ? (
+              t.role === 'notice' ? (
+                <NoticeTurn key={i} t={t} />
+              ) : t.failure && i === turns.length - 1 ? (
                 <div key={i} className="flex justify-start">
                   <FailedTurn t={t} working={working} onRetry={() => void retry()} />
                 </div>
@@ -456,6 +458,27 @@ function ConversationHeading({ id, title }: { id: string; title: string }) {
       <Button size="sm" variant="ghost" icon={copied ? <Check /> : <Link2 />} onClick={() => void copy()} title="Copy a link to this conversation, to paste in a note or another chat">
         {copied ? 'Copied' : 'Copy link'}
       </Button>
+    </div>
+  )
+}
+
+/**
+ * Riddle telling the Director something, not the person's words: a proposal
+ * failed when applied and the Director was asked to fix it. Its first line
+ * is what happened; the rest (the arguments it was made with) is detail.
+ */
+function NoticeTurn({ t }: { t: Turn }) {
+  const [first, ...rest] = t.content.split('\n')
+  const detail = rest.join('\n').trim()
+  return (
+    <div className="flex justify-center" role="note" aria-label="Notice from Riddle">
+      <div className="max-w-[86%] rounded-md border border-ochre/40 bg-ochre/5 px-3 py-2 text-xs">
+        <div className="flex items-center gap-1.5 text-2xs font-semibold uppercase tracking-wide text-ochre">
+          <AlertTriangle className="size-3" /> Riddle
+        </div>
+        <div className="mt-1 font-medium selectable">{first}</div>
+        {detail ? <div className="mt-1 text-clay selectable whitespace-pre-wrap break-words">{detail}</div> : null}
+      </div>
     </div>
   )
 }

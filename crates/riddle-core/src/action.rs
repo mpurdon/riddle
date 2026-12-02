@@ -255,6 +255,21 @@ pub struct PendingAction {
     pub reason: String,
     pub principal: Principal,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Set when the Director made this proposal to replace one that failed
+    /// when the person applied it, so the card can say it is new and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revises: Option<ProposalRevision>,
+}
+
+/// The failed proposal a repair replaces: what it was and how it failed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProposalRevision {
+    pub pending_id: String,
+    pub summary: String,
+    pub error: String,
 }
 
 /// What became of a proposal. A pending proposal used to vanish when it was

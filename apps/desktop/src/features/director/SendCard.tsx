@@ -21,6 +21,7 @@ import { Chip } from '@/components/ui/Chip'
 import { Tip } from '@/components/ui/Tooltip'
 import { ErrorCard } from '@/components/ErrorCard'
 import { MessageBody } from '@/components/MessageBody'
+import { RevisionLine } from './RevisionLine'
 
 /** The draft a send proposal names, from its real arguments. */
 export function draftRef(p: Pick<PendingAction, 'realArguments'>): { digId: string; draftId: string } | null {
@@ -77,6 +78,7 @@ export function SendCard({
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium selectable">{p.summary}</div>
+          <RevisionLine p={p} />
           <dl className="mt-1 grid grid-cols-[3.5rem_1fr] gap-x-2 gap-y-0.5">
             <dt className="text-clay">From</dt>
             <dd className="selectable">{from ?? 'the account’s address'}</dd>

@@ -32,6 +32,7 @@ pub mod corrections;
 pub mod director;
 pub mod fit;
 pub mod reads;
+pub mod repair;
 pub mod senders;
 pub mod series;
 pub mod tool_loop;

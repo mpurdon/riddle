@@ -166,8 +166,61 @@ fn from_never_hidden(app: &App, find: &Find) -> bool {
     }
 }
 
+/// The notification for a step of the Director's repair of a failed
+/// proposal. Like a Find's, it never carries the proposal's summary (a send
+/// card's names a recipient); the conversation it opens has the detail.
+pub fn repair_notification(stage: &riddle_core::RepairStage) -> (String, String) {
+    use riddle_core::RepairStage;
+    let (title, body) = match stage {
+        RepairStage::Started => (
+            "A proposal failed to apply".to_string(),
+            "The Director is working on a corrected one.".to_string(),
+        ),
+        RepairStage::Proposed { count: 1 } => (
+            "The Director has a new proposal".to_string(),
+            "It replaces the one that failed.".to_string(),
+        ),
+        RepairStage::Proposed { count } => (
+            format!("The Director has {count} new proposals"),
+            "They replace the one that failed.".to_string(),
+        ),
+        RepairStage::NoFix => (
+            "The Director could not fix a proposal".to_string(),
+            "It says why in the conversation.".to_string(),
+        ),
+        RepairStage::NeedsYou { reason } => (
+            "A failed proposal needs you".to_string(),
+            format!("The Director did not fix it: {reason}."),
+        ),
+    };
+    (title, body)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_repair_step_has_a_notification_that_names_no_proposal() {
+        use riddle_core::RepairStage;
+        let (t, b) = repair_notification(&RepairStage::Started);
+        assert_eq!(t, "A proposal failed to apply");
+        assert_eq!(b, "The Director is working on a corrected one.");
+        assert_eq!(
+            repair_notification(&RepairStage::Proposed { count: 1 }).0,
+            "The Director has a new proposal"
+        );
+        assert_eq!(
+            repair_notification(&RepairStage::Proposed { count: 2 }).0,
+            "The Director has 2 new proposals"
+        );
+        let (_, b) = repair_notification(&RepairStage::NeedsYou {
+            reason: "the corrected proposal failed too".into(),
+        });
+        assert_eq!(
+            b,
+            "The Director did not fix it: the corrected proposal failed too."
+        );
+    }
+
     use super::*;
     use riddle_core::*;
     use riddle_settings::NotificationSettings;

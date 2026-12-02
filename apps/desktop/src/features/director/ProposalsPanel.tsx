@@ -26,6 +26,7 @@ import { useAction } from '@/lib/useAction'
 import { useShortcuts } from '@/lib/useShortcuts'
 import { useComposerActions } from '@/features/messages/composer'
 import { SendCard, draftRef } from './SendCard'
+import { RevisionLine } from './RevisionLine'
 import { Button } from '@/components/ui/Button'
 import { Chip } from '@/components/ui/Chip'
 import { Input } from '@/components/ui/Field'
@@ -300,6 +301,7 @@ function ProposalCard({
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium selectable">{p.summary}</div>
+          <RevisionLine p={p} />
           <dl className="mt-1 grid grid-cols-[3.5rem_1fr] gap-x-2 gap-y-0.5">
             <dt className="text-clay">Reason</dt>
             <dd className="selectable">{p.reason}</dd>

@@ -14,6 +14,10 @@ pub enum TurnRole {
     User,
     Director,
     Tool,
+    /// Riddle telling the Director something, not the person's words: a
+    /// proposal the person applied failed, so the Director is asked to fix
+    /// it in the conversation that made it.
+    Notice,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

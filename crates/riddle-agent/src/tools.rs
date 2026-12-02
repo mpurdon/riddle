@@ -260,7 +260,10 @@ fn known_properties(name: &str) -> Option<(Vec<&'static str>, Vec<&'static str>)
         "create_mesh" => (&["text", "scope", "status"], &["text"]),
         "update_mesh" => (&["meshId", "text", "changeNote"], &["meshId", "text"]),
         "set_mesh_status" => (&["meshId", "status"], &["meshId", "status"]),
+        "set_mesh_fallback" => (&["meshId", "fallback"], &["meshId", "fallback"]),
         "apply_mesh_to_history" => (&["meshId", "windowDays"], &["meshId"]),
+        "save_list" => (&["name", "entries", "description"], &["name", "entries"]),
+        "delete_list" => (&["name"], &["name"]),
         "delete_mesh" | "restore_mesh" => (&["meshId"], &["meshId"]),
         "propose_signal" => (&["signal"], &["signal"]),
         "test_signal" => (&["name", "version", "definition", "sampleSize"], &["name"]),
@@ -332,7 +335,7 @@ pub fn action_schema(name: &str) -> Value {
                         json!({"type":"string","description":"ISO 8601: send at this time instead of now"})
                     } else if p == "source" {
                         json!({"type":"object","properties":{"kind":{"type":"string","enum":["forwarded"]},"messageId":{"type":"string"},"attachmentId":{"type":"string"}},"description":"Attach by reference to an attachment of a message; a local path is accepted from the user only"})
-                    } else if p.ends_with("Ids") || p == "strata" || p == "sources" {
+                    } else if p.ends_with("Ids") || p == "strata" || p == "sources" || p == "entries" {
                         json!({"type":"array"})
                     } else if p == "scope"
                         || p == "budget"
@@ -345,6 +348,8 @@ pub fn action_schema(name: &str) -> Value {
                         json!({"type":"integer"})
                     } else if p == "starred" {
                         json!({"type":"boolean","description":"true stars, false unstars"})
+                    } else if p == "fallback" {
+                        json!({"type":"boolean","description":"true marks a catch-all, false a specific rule"})
                     } else {
                         json!({"type":"string"})
                     };
@@ -355,6 +360,21 @@ pub fn action_schema(name: &str) -> Value {
         }
         None => json!({"type":"object"}),
     }
+}
+
+/// The required arguments a call left out, by the tool's own schema. The
+/// loop refuses such a call before it reaches the Action, so the model
+/// hears it in its own turn: `save_list` had no schema, the model sent `{}`,
+/// and the person found out when Apply failed.
+pub fn missing_required(name: &str, args: &Value) -> Vec<&'static str> {
+    known_properties(name)
+        .map(|(_, required)| {
+            required
+                .into_iter()
+                .filter(|k| args.get(*k).is_none_or(Value::is_null))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One line of risk metadata for the prompt and the tool description.

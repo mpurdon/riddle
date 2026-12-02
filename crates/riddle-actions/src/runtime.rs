@@ -252,6 +252,8 @@ impl Runtime {
         // A confirmation must match a pending action we issued.
         // The conversation behind this: the Director's own, or the one that proposed what the user confirms.
         let mut conversation_id = inv.principal.conversation_id().cloned();
+        // The proposal being applied, kept so a failure can be reported to its author.
+        let mut applying: Option<PendingAction> = None;
         let confirmed = if let Some(pid) = &inv.pending_id {
             let _ = repo::pending::expire_pending(&index, PENDING_TTL_MS);
             let pending = repo::pending::get_pending(&index, pid)?
@@ -263,6 +265,7 @@ impl Runtime {
             }
             repo::pending::remove_pending(&index, pid)?;
             conversation_id = conversation_id.or_else(|| pending.conversation_id().cloned());
+            applying = Some(pending);
             true
         } else {
             inv.confirmed && inv.principal.is_user()
@@ -297,6 +300,7 @@ impl Runtime {
                 return Err(RiddleError::policy_denied(reason));
             }
             Decision::Confirm(tier, reason) => {
+                action.validate(&ctx, &inv.args).await?;
                 let preview = action.preview(&ctx, &inv.args).await?;
                 let id = uuid::Uuid::now_v7().to_string();
                 self.replace_older_proposals(&index, action.as_ref(), &inv, &id);
@@ -310,6 +314,7 @@ impl Runtime {
                     reason,
                     principal: inv.principal.clone(),
                     created_at: self.services.clock.now(),
+                    revises: None,
                 };
                 repo::pending::put_pending(&index, &pending)?;
                 if !inv.principal.is_user() {
@@ -337,6 +342,18 @@ impl Runtime {
                     e,
                     "could not record the proposal's outcome"
                 );
+            }
+            // A Director's proposal that failed goes back to the Director,
+            // which may repair it; the event is the whole hand-off.
+            if let (Err(e), Some(p)) = (&outcome, &applying) {
+                if let Some(cid) = p.conversation_id() {
+                    self.services.emit(RiddleEvent::ProposalFailed {
+                        pending_id: p.id.clone(),
+                        conversation_id: Some(cid.clone()),
+                        summary: p.summary.clone(),
+                        kind: e.kind,
+                    });
+                }
             }
         }
         let (result_value, activity) = match outcome {

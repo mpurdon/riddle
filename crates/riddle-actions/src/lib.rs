@@ -148,6 +148,16 @@ pub trait Action: Send + Sync {
     ) -> riddle_core::ConfirmationPolicy {
         self.meta().confirmation
     }
+    /// Check the arguments without changing anything. The runtime calls it
+    /// before a call becomes a proposal, so a proposal that could never
+    /// apply goes back to its author as an error, not to the person as a
+    /// card: the Director proposed `save_list` with no arguments three
+    /// times, and `set_mesh_status` with a Mesh's name for its id twice,
+    /// and each failed only when the person pressed Apply (30 Nov 2026).
+    /// The default checks nothing; `execute` validates again either way.
+    async fn validate(&self, _ctx: &ActionContext, _args: &Value) -> Result<()> {
+        Ok(())
+    }
     /// Validate and describe what would really happen, for confirmation.
     async fn preview(&self, _ctx: &ActionContext, args: &Value) -> Result<Preview> {
         Ok(Preview {

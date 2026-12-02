@@ -1,7 +1,7 @@
 //! Pending (unconfirmed) actions and idempotency keys (§51, §52).
 
 use crate::{from_json, from_ts, now_ts, to_json, Store};
-use riddle_core::{ActivityId, PendingAction, ProposalOutcome, ProposalRecord};
+use riddle_core::{ActivityId, PendingAction, ProposalOutcome, ProposalRecord, ProposalRevision};
 use riddle_errors::Result;
 use rusqlite::{params, OptionalExtension};
 
@@ -55,21 +55,65 @@ pub fn proposals(
             "SELECT json, outcome, note, activity_id, resolved_at FROM proposals WHERE (?1 IS NULL OR conversation_id = ?1) ORDER BY created_at DESC LIMIT ?2",
         )?;
         let rows = st
-            .query_map(params![conversation_id, limit], |r| {
-                let proposal: PendingAction = from_json(r.get::<_, String>(0)?)?;
-                let outcome: String = r.get(1)?;
-                Ok(ProposalRecord {
-                    conversation_id: proposal.conversation_id().cloned(),
-                    proposal,
-                    outcome: serde_json::from_value(serde_json::Value::String(outcome))
-                        .unwrap_or(ProposalOutcome::Pending),
-                    note: r.get(2)?,
-                    activity_id: r.get::<_, Option<String>>(3)?.map(ActivityId::from),
-                    resolved_at: r.get::<_, Option<i64>>(4)?.map(from_ts),
-                })
-            })?
+            .query_map(params![conversation_id, limit], record_of)?
             .collect();
         rows
+    })
+}
+
+/// One proposal and what became of it, pending or resolved.
+pub fn get_proposal(store: &Store, id: &str) -> Result<Option<ProposalRecord>> {
+    store.read(|c| {
+        c.query_row(
+            "SELECT json, outcome, note, activity_id, resolved_at FROM proposals WHERE id = ?1",
+            [id],
+            record_of,
+        )
+        .optional()
+    })
+}
+
+fn record_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRecord> {
+    let proposal: PendingAction = from_json(r.get::<_, String>(0)?)?;
+    let outcome: String = r.get(1)?;
+    Ok(ProposalRecord {
+        conversation_id: proposal.conversation_id().cloned(),
+        proposal,
+        outcome: serde_json::from_value(serde_json::Value::String(outcome))
+            .unwrap_or(ProposalOutcome::Pending),
+        note: r.get(2)?,
+        activity_id: r.get::<_, Option<String>>(3)?.map(ActivityId::from),
+        resolved_at: r.get::<_, Option<i64>>(4)?.map(from_ts),
+    })
+}
+
+/// Mark a proposal as the Director's replacement for one that failed, in
+/// the pending list and the record alike. A proposal already resolved is
+/// left as it was; returns whether the pending one was marked.
+pub fn set_revises(store: &Store, id: &str, revision: &ProposalRevision) -> Result<bool> {
+    store.write(|c| {
+        let Some(json) = c
+            .query_row(
+                "SELECT json FROM pending_actions WHERE id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let mut p: PendingAction = from_json(json)?;
+        p.revises = Some(revision.clone());
+        let json = to_json(&p)?;
+        c.execute(
+            "UPDATE pending_actions SET json = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        c.execute(
+            "UPDATE proposals SET json = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        Ok(true)
     })
 }
 

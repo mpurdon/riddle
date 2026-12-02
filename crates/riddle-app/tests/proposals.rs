@@ -35,6 +35,7 @@ async fn declining_a_proposal_removes_it_from_the_pending_list_and_records_it_in
             read_untrusted: true,
         },
         created_at: chrono::Utc::now(),
+        revises: None,
     };
     repo::pending::put_pending(&index, &pending).unwrap();
     assert_eq!(repo::pending::list_pending(&index).unwrap().len(), 1);

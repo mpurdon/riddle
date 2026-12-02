@@ -49,6 +49,24 @@ fn mesh_ref(m: &Mesh) -> EntityRef {
     EntityRef::new(EntityKind::Mesh, &m.id)
 }
 
+/// The Mesh `meshId` names, for `validate`: a missing id or one that names
+/// nothing is refused before the call becomes a proposal.
+fn named_mesh(ctx: &ActionContext, args: &Value) -> Result<Mesh> {
+    let id = MeshId(arg_str(args, "meshId")?.to_string());
+    MeshService::new(ctx.services.stores.index()).latest(&id)
+}
+
+/// A list's name as `save_list` and `delete_list` take it, checked.
+fn list_name(args: &Value) -> Result<String> {
+    let name = arg_str(args, "name")?.trim().to_ascii_lowercase();
+    if !NamedListDef::valid_name(&name) {
+        return Err(RiddleError::invalid(
+            "a list name is lowercase letters, digits and _, like banks or keep_promotions",
+        ));
+    }
+    Ok(name)
+}
+
 fn parse_status(v: Option<&Value>) -> Result<Option<MeshStatus>> {
     match v.and_then(|s| s.as_str()) {
         None => Ok(None),
@@ -244,6 +262,11 @@ impl Action for SetMeshStatus {
             .and_then(|v| v.as_str())
             .map(str::to_string)
     }
+    async fn validate(&self, ctx: &ActionContext, args: &Value) -> Result<()> {
+        parse_status(args.get("status"))?
+            .ok_or_else(|| RiddleError::invalid("missing argument status"))?;
+        named_mesh(ctx, args).map(|_| ())
+    }
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let id = MeshId(arg_str(&args, "meshId")?.to_string());
         let status = parse_status(args.get("status"))?
@@ -292,6 +315,14 @@ impl Action for SetMeshFallback {
         .autonomy(Autonomy::Trusted)
         .changes_rules()
         .build()
+    }
+    async fn validate(&self, ctx: &ActionContext, args: &Value) -> Result<()> {
+        if !args.get("fallback").is_some_and(Value::is_boolean) {
+            return Err(RiddleError::invalid(
+                "missing argument fallback (true or false)",
+            ));
+        }
+        named_mesh(ctx, args).map(|_| ())
     }
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let id = MeshId(arg_str(&args, "meshId")?.to_string());
@@ -345,13 +376,20 @@ impl Action for SaveList {
         .changes_rules()
         .build()
     }
-    async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
-        let name = arg_str(&args, "name")?.trim().to_ascii_lowercase();
-        if !NamedListDef::valid_name(&name) {
-            return Err(RiddleError::invalid(
-                "a list name is lowercase letters, digits and _, like banks or keep_promotions",
-            ));
+    async fn validate(&self, _ctx: &ActionContext, args: &Value) -> Result<()> {
+        list_name(args)?;
+        match args.get("entries") {
+            Some(Value::Array(items)) if items.iter().all(Value::is_string) => Ok(()),
+            Some(_) => Err(RiddleError::invalid(
+                "entries is a list of addresses and domains, like [\"bank.example\"]",
+            )),
+            None => Err(RiddleError::invalid(
+                "missing argument entries: the list's addresses and domains, all of them, since save_list replaces the list",
+            )),
         }
+    }
+    async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
+        let name = list_name(&args)?;
         let entries: Vec<String> =
             serde_json::from_value(args.get("entries").cloned().unwrap_or(json!([])))
                 .map_err(|e| RiddleError::invalid(format!("entries: {e}")))?;
@@ -414,6 +452,9 @@ impl Action for DeleteList {
             .changes_rules()
             .build()
     }
+    async fn validate(&self, _ctx: &ActionContext, args: &Value) -> Result<()> {
+        list_name(args).map(|_| ())
+    }
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let name = arg_str(&args, "name")?.trim().to_ascii_lowercase();
         let index = ctx.services.stores.index();
@@ -473,6 +514,9 @@ impl Action for DeleteMesh {
             .changes_rules()
             .build()
     }
+    async fn validate(&self, ctx: &ActionContext, args: &Value) -> Result<()> {
+        named_mesh(ctx, args).map(|_| ())
+    }
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let id = MeshId(arg_str(&args, "meshId")?.to_string());
         let m = MeshService::new(ctx.services.stores.index()).delete(&id)?;
@@ -507,6 +551,9 @@ impl Action for RestoreMesh {
             .autonomy(Autonomy::Trusted)
             .changes_rules()
             .build()
+    }
+    async fn validate(&self, ctx: &ActionContext, args: &Value) -> Result<()> {
+        named_mesh(ctx, args).map(|_| ())
     }
     async fn execute(&self, ctx: &ActionContext, args: Value) -> Result<ActionResult> {
         let id = MeshId(arg_str(&args, "meshId")?.to_string());

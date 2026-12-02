@@ -19,8 +19,9 @@ use crate::tools;
 use parking_lot::{Mutex, RwLock};
 use riddle_ai::{director_register, LlmMessage, PromptName, PromptStore};
 use riddle_core::{
-    Clock, Conversation, ConversationId, Dig, DigId, EventSink, PrivacyMode, RiddleEvent,
-    ToolAllowance, Turn, TurnFailure, TurnRole, UiLevel, UserProfile,
+    Clock, Conversation, ConversationId, Dig, DigId, EventSink, PrivacyMode, ProposalRecord,
+    ProposalRevision, RepairStage, RiddleEvent, ToolAllowance, Turn, TurnFailure, TurnRole,
+    UiLevel, UserProfile,
 };
 use riddle_errors::{Result, RiddleError};
 use riddle_observability::{rerror, rinfo, rwarn, Category, Timed};
@@ -79,6 +80,19 @@ pub struct SendRequest {
     /// ("Talk to the Director about this" names the sender and subject);
     /// otherwise the first line of the message.
     pub title: Option<String>,
+}
+
+/// What `Director::repair` did with a failed proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairStart {
+    /// A repair turn is running (or ran, for `repair_and_wait`).
+    Started,
+    /// The failure was not the proposal's fault; nothing was asked.
+    NotRepairable,
+    /// It was itself a repair: the conversation says it failed too.
+    GaveUp,
+    /// A turn was already running in that conversation.
+    Busy,
 }
 
 pub struct Director {
@@ -172,6 +186,180 @@ impl Director {
         Ok(())
     }
 
+    /// Ask the Director to repair a proposal that failed when the person
+    /// applied it (`crate::repair`). Returns at once; the turn runs on a
+    /// spawned task and `DirectorRepair` events say how it went.
+    pub fn repair(
+        self: &Arc<Self>,
+        failed: &ProposalRecord,
+        kind: riddle_errors::ErrorKind,
+    ) -> Result<RepairStart> {
+        let (start, cid) = self.begin_repair(failed, kind)?;
+        if start == RepairStart::Started {
+            let me = self.clone();
+            let revision = crate::repair::revision_of(failed);
+            tokio::spawn(async move {
+                me.run(&cid, false, Some(&revision)).await;
+            });
+        }
+        Ok(start)
+    }
+
+    /// `repair`, awaiting the turn; for tests and the CLI.
+    pub async fn repair_and_wait(
+        self: &Arc<Self>,
+        failed: &ProposalRecord,
+        kind: riddle_errors::ErrorKind,
+    ) -> Result<RepairStart> {
+        let (start, cid) = self.begin_repair(failed, kind)?;
+        if start == RepairStart::Started {
+            let revision = crate::repair::revision_of(failed);
+            self.run(&cid, false, Some(&revision)).await;
+        }
+        Ok(start)
+    }
+
+    /// Decide whether to repair, and when so, write the notice and take the
+    /// conversation's in-flight slot in the same step as `begin`.
+    fn begin_repair(
+        &self,
+        failed: &ProposalRecord,
+        kind: riddle_errors::ErrorKind,
+    ) -> Result<(RepairStart, ConversationId)> {
+        if failed.outcome != riddle_core::ProposalOutcome::Failed {
+            return Err(RiddleError::invalid(
+                "only a proposal that failed when applied is repaired",
+            ));
+        }
+        let cid = failed
+            .conversation_id
+            .clone()
+            .ok_or_else(|| RiddleError::invalid("that proposal has no Director conversation"))?;
+        if !crate::repair::repairable(kind) {
+            rinfo!(
+                Category::Director,
+                "proposal {} failed ({}); not a repair",
+                riddle_observability::redact(&failed.proposal.id),
+                kind.as_str()
+            );
+            return Ok((RepairStart::NotRepairable, cid));
+        }
+        let index = self.stores.index();
+        let mut conv = repo::conversations::get(&index, &cid)?
+            .ok_or_else(|| RiddleError::not_found("no such conversation"))?;
+        let summary = failed.proposal.summary.clone();
+        let mut busy = self.in_flight.lock();
+        if busy.contains(&cid) {
+            // A turn is writing this conversation; a notice now would race it.
+            drop(busy);
+            self.repair_event(
+                &cid,
+                &summary,
+                RepairStage::NeedsYou {
+                    reason: "the Director was busy in that conversation".into(),
+                },
+            );
+            return Ok((RepairStart::Busy, cid));
+        }
+        let second = failed.proposal.revises.is_some();
+        let now = self.clock.now();
+        conv.turns.push(Turn {
+            role: TurnRole::Notice,
+            content: if second {
+                crate::repair::gave_up(failed)
+            } else {
+                crate::repair::notice(failed)
+            },
+            tool_calls: vec![],
+            created_at: now,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+            failure: None,
+            stopped_early: None,
+        });
+        conv.updated_at = now;
+        if !second {
+            busy.insert(cid.clone());
+        }
+        drop(busy);
+        if let Err(e) = repo::conversations::upsert(&index, &conv) {
+            if !second {
+                self.in_flight.lock().remove(&cid);
+            }
+            return Err(e);
+        }
+        rinfo!(
+            Category::Director,
+            "proposal {} failed ({}); {}",
+            riddle_observability::redact(&failed.proposal.id),
+            kind.as_str(),
+            if second {
+                "a repair failed too, stopping"
+            } else {
+                "repairing"
+            }
+        );
+        if second {
+            self.repair_event(
+                &cid,
+                &summary,
+                RepairStage::NeedsYou {
+                    reason: "the corrected proposal failed too".into(),
+                },
+            );
+            return Ok((RepairStart::GaveUp, cid));
+        }
+        self.repair_event(&cid, &summary, RepairStage::Started);
+        Ok((RepairStart::Started, cid))
+    }
+
+    /// After a repair turn: mark what it proposed as replacing the failed
+    /// proposal, and say what came of it. Marking is bookkeeping; a failed
+    /// write leaves an unmarked card, not a failed turn.
+    fn finish_repair(
+        &self,
+        cid: &ConversationId,
+        revision: &ProposalRevision,
+        result: &Result<Vec<String>>,
+    ) {
+        let stage = match result {
+            Err(e) => RepairStage::NeedsYou {
+                reason: format!("the Director's turn failed: {}", e.message),
+            },
+            Ok(ids) => {
+                let index = self.stores.index();
+                let mut count = 0u32;
+                for id in ids {
+                    match repo::pending::set_revises(&index, id, revision) {
+                        Ok(true) => count += 1,
+                        Ok(false) => {}
+                        Err(e) => riddle_observability::swallowed!(
+                            Category::Director,
+                            "proposal_revises",
+                            e,
+                            "could not mark a proposal as a repair"
+                        ),
+                    }
+                }
+                if count > 0 {
+                    RepairStage::Proposed { count }
+                } else {
+                    RepairStage::NoFix
+                }
+            }
+        };
+        self.repair_event(cid, &revision.summary, stage);
+    }
+
+    fn repair_event(&self, cid: &ConversationId, summary: &str, stage: RepairStage) {
+        self.events.emit(RiddleEvent::DirectorRepair {
+            conversation_id: cid.clone(),
+            summary: summary.to_string(),
+            stage,
+        });
+    }
+
     /// Validate first, then take the in-flight slot only around the write
     /// that commits to the turn, so no error path has a slot to give back.
     fn begin_retry(&self, id: &ConversationId) -> Result<()> {
@@ -185,7 +373,11 @@ impl Director {
         {
             conv.turns.pop();
         }
-        if !conv.turns.last().is_some_and(|t| t.role == TurnRole::User) {
+        if !conv
+            .turns
+            .last()
+            .is_some_and(|t| matches!(t.role, TurnRole::User | TurnRole::Notice))
+        {
             return Err(RiddleError::invalid(
                 "nothing to retry: the last turn is not a message of yours that failed",
             ));
@@ -266,6 +458,18 @@ impl Director {
 
     /// Run one turn to completion, emitting events and persisting the result.
     pub async fn run_turn(&self, conversation_id: &ConversationId, allow_contamination: bool) {
+        self.run(conversation_id, allow_contamination, None).await
+    }
+
+    /// A turn, and when it repairs a failed proposal, what came of that:
+    /// each proposal it made is marked as the replacement, and the person
+    /// hears whether there is one.
+    async fn run(
+        &self,
+        conversation_id: &ConversationId,
+        allow_contamination: bool,
+        repair: Option<&ProposalRevision>,
+    ) {
         let _t = Timed::start(
             Category::Director,
             format!(
@@ -276,13 +480,16 @@ impl Director {
         );
         let result = self.turn(conversation_id, allow_contamination).await;
         let error = match &result {
-            Ok(()) => None,
+            Ok(_) => None,
             Err(e) => {
                 rwarn!(Category::Director, "turn failed: {}", e.kind.as_str());
                 self.record_failure(conversation_id, e);
                 Some(e.message.clone())
             }
         };
+        if let Some(revision) = repair {
+            self.finish_repair(conversation_id, revision, &result);
+        }
         self.in_flight.lock().remove(conversation_id);
         self.events.emit(RiddleEvent::DirectorDone {
             conversation_id: conversation_id.clone(),
@@ -290,11 +497,12 @@ impl Director {
         });
     }
 
+    /// One turn; returns the ids of the proposals it made.
     async fn turn(
         &self,
         conversation_id: &ConversationId,
         allow_contamination: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let index = self.stores.index();
         let conv = repo::conversations::get(&index, conversation_id)?
             .ok_or_else(|| RiddleError::not_found("no such conversation"))?;
@@ -382,7 +590,9 @@ impl Director {
             outcome.read_untrusted,
             outcome.stop
         );
-        self.record_outcome(&conv.id, outcome, &prompt.version)
+        let proposals: Vec<String> = outcome.proposals.iter().map(|(id, _)| id.clone()).collect();
+        self.record_outcome(&conv.id, outcome, &prompt.version)?;
+        Ok(proposals)
     }
 
     /// The turn's limits, widened by what the person allowed. "Keep going"
@@ -654,6 +864,18 @@ fn excluded_line(excluded: &[&Dig]) -> String {
 
 /// Prior turns as model messages: user and Director text only; tool
 /// results are not replayed (§44), only a note of which tools were used.
+/// A user-side message, joined to the one before when that is a user
+/// message too (a notice followed by the person's words), so the
+/// transcript still alternates.
+fn push_user(out: &mut Vec<LlmMessage>, text: String) {
+    match out.last_mut() {
+        Some(last) if last.role == riddle_ai::Role::User => {
+            last.content.push(riddle_ai::ContentBlock::text(text))
+        }
+        _ => out.push(LlmMessage::user(text)),
+    }
+}
+
 fn history(conv: &Conversation, limit: usize) -> Vec<LlmMessage> {
     let turns: Vec<&Turn> = conv
         .turns
@@ -668,7 +890,8 @@ fn history(conv: &Conversation, limit: usize) -> Vec<LlmMessage> {
             continue;
         }
         match t.role {
-            TurnRole::User => out.push(LlmMessage::user(t.content.clone())),
+            TurnRole::User => push_user(&mut out, t.content.clone()),
+            TurnRole::Notice => push_user(&mut out, crate::repair::for_model(&t.content)),
             TurnRole::Director => {
                 let mut text = t.content.clone();
                 if !t.tool_calls.is_empty() {

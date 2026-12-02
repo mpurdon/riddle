@@ -893,6 +893,7 @@ impl App {
                 }
             });
         }
+        self.watch_failed_proposals();
         // Refresh requests from Actions (refresh_now, inject) become jobs. One
         // drain task for every Dig, looked up at request time, so an account
         // added after launch is refreshed like any other.
@@ -931,6 +932,56 @@ impl App {
     /// each other. A follow-up that applies writes of its own does not
     /// chain another (it would dedupe onto itself): the next poll
     /// reconciles those.
+    /// A Director proposal that failed at Apply goes back to the Director,
+    /// which repairs it when the failure was the proposal's own fault
+    /// (`riddle_agent::repair`). Started with the background work; public
+    /// so a test can run it without the rest.
+    pub fn watch_failed_proposals(self: &Arc<Self>) {
+        let mut rx = self.events.subscribe();
+        let app = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(RiddleEvent::ProposalFailed {
+                        pending_id,
+                        conversation_id: Some(_),
+                        kind,
+                        ..
+                    }) => app.repair_proposal(&pending_id, kind),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    /// Hand a failed Director proposal back to the Director. Bookkeeping
+    /// for the failure the person already saw: a repair that cannot start
+    /// is logged, never raised.
+    pub fn repair_proposal(&self, pending_id: &str, kind: riddle_errors::ErrorKind) {
+        let Some(director) = self.services.get::<riddle_agent::director::Director>() else {
+            return;
+        };
+        let record = match repo::pending::get_proposal(&self.stores.index(), pending_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => return rwarn!(Category::Director, "failed proposal not on record"),
+            Err(e) => {
+                return rwarn!(
+                    Category::Director,
+                    "failed proposal not read: {}",
+                    e.kind.as_str()
+                )
+            }
+        };
+        if let Err(e) = director.repair(&record, kind) {
+            rwarn!(
+                Category::Director,
+                "repair not started: {}",
+                e.kind.as_str()
+            );
+        }
+    }
+
     pub fn enqueue_follow_up_sync(&self, dig: &Dig) {
         if let Some(ops) = self.services.get::<Ops>() {
             let _ = ops.queue.enqueue(
