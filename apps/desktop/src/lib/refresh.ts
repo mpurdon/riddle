@@ -104,3 +104,9 @@ export function addStrataToRows(qc: QueryClient, ids: ReadonlySet<string>, strat
     return merged.length === m.strata.length ? m : { ...m, strata: merged }
   })
 }
+
+/** The rows whose open Find an Action closed: they no longer offer Done. */
+export function clearFindOnRows(qc: QueryClient, findIds: ReadonlySet<string>): void {
+  if (!findIds.size) return
+  patchRows<MessageSummary>(qc, PAGED_MESSAGE_KEYS, (m) => (m.findId && findIds.has(m.findId) ? { ...m, findId: null } : m))
+}

@@ -104,7 +104,7 @@ pub(crate) fn apply_labels(
 /// by message: each one gets exactly the add and remove that returns it to
 /// its own earlier state, so one undo over a mixed selection (some starred,
 /// some not) restores each row.
-fn restore_labels(
+pub(crate) fn restore_labels(
     ctx: &ActionContext,
     dig: &Dig,
     store: &Store,
@@ -169,6 +169,10 @@ pub(crate) fn set_unread(
 struct Restore {
     dig_id: DigId,
     items: Vec<LabelSnapshot>,
+    /// Know Finds the read closed (`mark_read`) or the unread opened
+    /// (`mark_unread`), put back by undo (`find_reading`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    finds: Vec<FindId>,
 }
 
 fn restore_of(restore: &Value) -> Result<Restore> {
@@ -215,6 +219,7 @@ fn labelled(
     let restore = serde_json::to_value(Restore {
         dig_id: dig.id.clone(),
         items: snapshots,
+        finds: vec![],
     })?;
     Ok(ActionResult::ok(json!({ value_key: n }), summary)
         .with_affected(message_refs(ids))
@@ -249,27 +254,63 @@ impl Action for MarkRead {
         let ids = message_ids(&args)?;
         let snaps = apply_labels(ctx, &dig, &store, &ids, &[], &[UNREAD], "read")?;
         let n = snaps.len();
-        labelled(
-            &dig,
-            &ids,
-            snaps,
-            "marked",
-            format!("Marked {} read", riddle_core::text::plural(n, "message")),
-            "Mark unread again",
-        )
+        // A Know Find is done once its mail is read (`find_reading`).
+        let done = crate::find_reading::settle_know_finds(ctx, &ids);
+        let mut summary = format!("Marked {} read", riddle_core::text::plural(n, "message"));
+        if !done.is_empty() {
+            summary.push_str(&format!(
+                "; {} done",
+                riddle_core::text::plural(done.len(), "Know Find")
+            ));
+        }
+        let r = labelled(&dig, &ids, snaps, "marked", summary, "Mark unread again")?;
+        Ok(with_finds(r, &done, "findsDone"))
     }
     async fn undo(&self, ctx: &ActionContext, restore: Value) -> Result<ActionResult> {
         let r = restore_of(&restore)?;
         let (dig, store) = dig_of_restore(ctx, &r)?;
         let n = restore_labels(ctx, &dig, &store, &r.items, &[UNREAD], "unread")?;
+        let reopened = crate::find_reading::put_finds_back(ctx, &r.finds, true);
         Ok(ActionResult::ok(
-            json!({ "unread": n }),
+            json!({ "unread": n, "findsReopened": reopened }),
             format!(
                 "Marked {} unread again",
                 riddle_core::text::plural(n, "message")
             ),
+        )
+        .with_affected(
+            r.finds
+                .iter()
+                .map(|f| EntityRef::new(EntityKind::Find, f))
+                .collect(),
         ))
     }
+}
+
+/// A label action's result with the Finds it closed or opened: named in the
+/// value for the client's toast, among the affected entities so the Finds
+/// list refreshes, and in the restore data so undo puts them back.
+fn with_finds(mut r: ActionResult, finds: &[Find], key: &str) -> ActionResult {
+    if finds.is_empty() {
+        return r;
+    }
+    if let Some(o) = r.value.as_object_mut() {
+        o.insert(key.into(), crate::find_reading::finds_value(finds));
+    }
+    r.affected.extend(
+        finds
+            .iter()
+            .map(|f| EntityRef::new(EntityKind::Find, &f.id)),
+    );
+    if let UndoInfo::Undoable { restore, .. } = &mut r.undo {
+        if let Some(o) = restore.as_object_mut() {
+            o.insert(
+                "finds".into(),
+                json!(finds.iter().map(|f| &f.id).collect::<Vec<_>>()),
+            );
+        }
+    }
+    r
 }
 
 /// `mark_unread`: the selection unread; undo marks it read again.
@@ -296,25 +337,35 @@ impl Action for MarkUnread {
         let ids = message_ids(&args)?;
         let snaps = apply_labels(ctx, &dig, &store, &ids, &[UNREAD], &[], "unread")?;
         let n = snaps.len();
-        labelled(
-            &dig,
-            &ids,
-            snaps,
-            "marked",
-            format!("Marked {} unread", riddle_core::text::plural(n, "message")),
-            "Mark read again",
-        )
+        // Unread is "come back to this": a Know Find reading closed opens again.
+        let opened = crate::find_reading::reopen_read_finds(ctx, &ids);
+        let mut summary = format!("Marked {} unread", riddle_core::text::plural(n, "message"));
+        if !opened.is_empty() {
+            summary.push_str(&format!(
+                "; {} open again",
+                riddle_core::text::plural(opened.len(), "Know Find")
+            ));
+        }
+        let r = labelled(&dig, &ids, snaps, "marked", summary, "Mark read again")?;
+        Ok(with_finds(r, &opened, "findsReopened"))
     }
     async fn undo(&self, ctx: &ActionContext, restore: Value) -> Result<ActionResult> {
         let r = restore_of(&restore)?;
         let (dig, store) = dig_of_restore(ctx, &r)?;
         let n = restore_labels(ctx, &dig, &store, &r.items, &[UNREAD], "read")?;
+        let closed = crate::find_reading::put_finds_back(ctx, &r.finds, false);
         Ok(ActionResult::ok(
-            json!({ "read": n }),
+            json!({ "read": n, "findsDone": closed }),
             format!(
                 "Marked {} read again",
                 riddle_core::text::plural(n, "message")
             ),
+        )
+        .with_affected(
+            r.finds
+                .iter()
+                .map(|f| EntityRef::new(EntityKind::Find, f))
+                .collect(),
         ))
     }
 }

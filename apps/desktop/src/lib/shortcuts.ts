@@ -61,13 +61,13 @@ export const SHORTCUTS: Shortcut[] = [
   { id: 'select', keys: 'x', label: 'Select or deselect the row', scope: 'list' },
   { id: 'select_all', keys: 'shift+x', label: 'Select or clear every row', scope: 'list' },
 
-  { id: 'resolve', keys: 'e', label: 'Resolve: mark the Find as dealt with', scope: 'finds' },
+  { id: 'resolve', keys: 'e', label: 'Resolve: mark the Find as dealt with and its mail read', scope: 'finds' },
   { id: 'snooze', keys: 's', label: 'Snooze (opens the picker)', scope: 'finds' },
   { id: 'dismiss', keys: 'd', label: 'Not important: close it and tell Riddle it was wrong', scope: 'finds' },
   { id: 'retype', keys: 'r', label: 'Change the Find type (opens the picker)', scope: 'finds' },
   { id: 'why', keys: 'w', label: 'Why? Show or hide the explanation', scope: 'finds' },
 
-  { id: 'archive', keys: 'e', label: 'Archive: record it as Filed', scope: 'messages' },
+  { id: 'archive', keys: 'e', label: 'Done: resolve the open Find a message belongs to and mark it read; a message with no open Find is archived (recorded as Filed)', scope: 'messages' },
   { id: 'spoil', keys: '#', label: 'Move to Spoil', scope: 'messages' },
   { id: 'contamination', keys: '!', label: 'Mark as Contamination', scope: 'messages' },
   { id: 'snooze_message', keys: 's', label: 'Snooze (opens the picker)', scope: 'messages' },

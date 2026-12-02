@@ -99,6 +99,9 @@ pub enum ResolvedBy {
     ThreadState,
     Temporal,
     Director,
+    /// The person read every message of a Know Find: knowing it was the
+    /// work. Marking one unread again reopens it.
+    Read,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -215,7 +218,10 @@ pub fn series_key_scoped(
 /// A subject as a series name: lower case, reply and forward prefixes
 /// dropped, every run of digits one `#`, runs of spaces one space. A
 /// reminder counts down ("in 28 days", "in 14 days") and a login notice
-/// names an address; neither makes a new series.
+/// names an address; neither makes a new series. A word of seven or more
+/// hex digits with a digit in it is a commit or build id and is one `#`
+/// too: a CI job failing on each new commit is one series, where "#d#f"
+/// for `3d2846f` would have started a new one per commit (2 Dec 2026).
 pub fn series_subject(subject: &str) -> String {
     let mut s = subject.trim().to_lowercase();
     loop {
@@ -228,6 +234,7 @@ pub fn series_subject(subject: &str) -> String {
             None => break,
         }
     }
+    let s = fold_hex_ids(&s);
     let mut out = String::with_capacity(s.len());
     let (mut in_digits, mut in_space) = (false, false);
     for c in s.chars() {
@@ -253,6 +260,37 @@ pub fn series_subject(subject: &str) -> String {
     out.trim_end().to_string()
 }
 
+/// Every word of seven or more hex digits holding a digit and a letter
+/// becomes one digit, so the digit folding after it reads it as `#`. Words
+/// are runs of ASCII letters and digits: "deadbeef" has no digit and
+/// "build1234x" has a non-hex letter, so both are left as they are.
+fn fold_hex_ids(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let hex_id = word.len() >= 7
+            && word.chars().all(|c| c.is_ascii_hexdigit())
+            && word.chars().any(|c| c.is_ascii_digit())
+            && word.chars().any(|c| c.is_ascii_alphabetic());
+        if hex_id {
+            out.push('0');
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod series_tests {
     use super::*;
@@ -276,6 +314,23 @@ mod series_tests {
             series_subject("Login notification from 10.0.0.1 (Canada (CA))"),
             "login notification from #.#.#.# (canada (ca))"
         );
+    }
+
+    #[test]
+    fn a_ci_failure_on_a_new_commit_is_the_same_series_and_another_branch_is_not() {
+        let a = series_subject("[mpurdon/rea] Run failed: CI - main (3d2846f)");
+        assert_eq!(a, "[mpurdon/rea] run failed: ci - main (#)");
+        assert_eq!(
+            a,
+            series_subject("[mpurdon/rea] Run failed: CI - main (a91c0be)")
+        );
+        assert_ne!(
+            a,
+            series_subject("[mpurdon/rea] Run failed: CI - release (a91c0be)")
+        );
+        // A word with no digit, or a letter past f, is a word, not an id.
+        assert_eq!(series_subject("deadbeef cafe"), "deadbeef cafe");
+        assert_eq!(series_subject("build1234x"), "build#x");
     }
 
     #[test]

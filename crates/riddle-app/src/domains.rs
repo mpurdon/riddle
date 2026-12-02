@@ -335,7 +335,7 @@ impl App {
                 .chain(riddle_projection::actions())
                 .chain(riddle_sync::actions())
                 .chain(riddle_sift::actions())
-                .chain(riddle_finds::actions())
+                .chain(crate::find_reading::wrap(riddle_finds::actions()))
                 .chain(riddle_mesh::actions())
                 .chain(riddle_signals::actions())
                 .chain(crate::actions::actions())

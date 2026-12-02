@@ -18,7 +18,7 @@ import { confirmsImmediately, pendingFrom } from './confirm'
 import { fmtBy } from './format'
 import { gmailEffectLine, isMailboxAction } from './gmailEffect'
 import { isRiddleError, log, toRiddleError } from './ipc'
-import { addStrataToRows, dropMessageRows, setLabelsOnRows } from './refresh'
+import { addStrataToRows, clearFindOnRows, dropMessageRows, setLabelsOnRows } from './refresh'
 import { dispositionLabel, errorAffordance, importanceLabel } from './selectors'
 import { toast, useConfirmQueue } from './stores'
 import type { DevInfo, Settings } from './types'
@@ -76,8 +76,8 @@ const DEFAULT_INVALIDATIONS: Record<string, QueryKey[]> = {
   label_messages: [qk.messages, qk.strata],
   snooze_messages: [qk.messages],
   permanent_delete: [qk.messages, qk.summary],
-  resolve_find: [qk.finds, qk.summary],
-  dismiss_find: [qk.finds, qk.summary],
+  resolve_find: [qk.finds, qk.summary, qk.messages],
+  dismiss_find: [qk.finds, qk.summary, qk.messages],
   snooze_find: [qk.finds, qk.summary],
   retype_find: [qk.finds],
   undo_activity: [qk.activity, qk.messages, qk.finds, qk.summary, qk.meshes, qk.strata, qk.profile, qk.settings, qk.signals, qk.trustStats, qk.allDrafts, qk.taskCentre],
@@ -249,8 +249,7 @@ export function useAction() {
     // The client's short titles where it has them; otherwise the Activity sentence the backend wrote.
     const base = opts.successToast ?? (outcome.replayed ? null : (summaryFor(action, args) ?? (SILENT.has(action) ? null : outcome.summary || null)))
     if (!base) return
-    const effect = effectSuffix(qc, action, args, opts)
-    const title = effect ? `${base} · ${effect}` : base
+    const title = [base, findsLine(action, outcome.result), effectSuffix(qc, action, args, opts)].filter(Boolean).join(' · ')
     toast(title, {
       kind: 'success',
       action:
@@ -285,15 +284,37 @@ function effectSuffix(qc: ReturnType<typeof useQueryClient>, action: string, arg
   return gmailEffectLine(action, args, { dig, dev, armed })
 }
 
+/**
+ * What a read or unread did to Know Finds, for the toast: reading closes a
+ * Know Find whose mail is all read, unread opens it again
+ * (`riddle_app::find_reading`). Null when it touched none.
+ */
+export function findsLine(action: string, result: unknown): string | null {
+  const count = (key: string): number => {
+    const v = result && typeof result === 'object' ? (result as Record<string, unknown>)[key] : undefined
+    return Array.isArray(v) ? v.length : 0
+  }
+  const name = (n: number) => (n === 1 ? 'its Know Find' : `${n} Know Finds`)
+  if (action === 'mark_read' && count('findsDone')) return `${name(count('findsDone'))} done`
+  if (action === 'mark_unread' && count('findsReopened')) return `${name(count('findsReopened'))} open again`
+  return null
+}
+
 /** Actions whose success is its own feedback; no toast even though the outcome carries a sentence. */
 const SILENT = new Set(['create_draft', 'update_draft', 'refresh_now', 'test_signal', 'evaluate_signal', 'connect_gmail'])
 
 /** The verbs after which a message leaves the list it was acted on from. */
 const ROW_LEAVES = new Set(['archive_messages', 'move_to_spoil', 'mark_contamination', 'snooze_messages', 'restore_messages', 'permanent_delete', 'move_to_trash', 'report_spam', 'not_spam'])
 
+/** The verbs whose affected Finds are closed ones (`mark_read` names only the Know Finds it closed). */
+const FIND_CLOSERS = new Set(['resolve_find', 'dismiss_find', 'mark_read'])
+
 /** The verbs that set a Gmail label on the row without moving it: the row's weight and star read `labels`. */
 const LABEL_CHANGES: Record<string, (args: Record<string, unknown>) => { add?: string[]; remove?: string[] }> = {
   mark_read: () => ({ remove: ['UNREAD'] }),
+  // Closing a Find reads its mail (`riddle_app::find_reading`); the outcome names the messages that changed.
+  resolve_find: () => ({ remove: ['UNREAD'] }),
+  dismiss_find: () => ({ remove: ['UNREAD'] }),
   mark_unread: () => ({ add: ['UNREAD'] }),
   star_messages: (args) => (args.starred === false ? { remove: ['STARRED'] } : { add: ['STARRED'] }),
 }
@@ -309,6 +330,8 @@ const LABEL_CHANGES: Record<string, (args: Record<string, unknown>) => { add?: s
  * it is confirmed.
  */
 function patchRows(qc: QueryClient, action: string, affected: EntityRef[], args: Record<string, unknown>): void {
+  // A Find closed (resolved, dismissed, or a Know Find read): its rows stop offering Done.
+  if (FIND_CLOSERS.has(action)) clearFindOnRows(qc, new Set(affected.filter((e) => e.kind === 'find').map((e) => e.id)))
   const ids = new Set(affected.filter((e) => e.kind === 'message').map((e) => e.id))
   if (!ids.size) return
   if (ROW_LEAVES.has(action)) dropMessageRows(qc, ids)

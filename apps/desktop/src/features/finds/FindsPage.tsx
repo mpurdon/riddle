@@ -44,6 +44,7 @@ import { messagePath, type MessageQueue } from '@/features/messages/queue'
 import { bulkOutcome, FINDS_TABS, findStatusLabel, type FindsTab, tabEmptyState, tabForStatus, tabSubtitle, targetLabel } from './model'
 import { FindTypeOverlay, SnoozeOverlay } from '@/components/OverlayList'
 import { SelectionBar } from './SelectionBar'
+import { readTargets, useReadOnLeave } from './readOnLeave'
 import { useBulkRun } from './useBulkRun'
 import { usePagedFinds } from './usePagedFinds'
 import { Resizable } from '@/components/Resizable'
@@ -302,6 +303,8 @@ function FindDetail({ find, selectedCount, selectedOpen, whyOpen, onWhy, onResol
   useEffect(() => setExpanded(null), [thread.data])
   // The mail to read: the message that raised the Find, else the latest in the thread.
   const lead = source ?? messages.at(-1)
+  // What was read here is marked read on moving on (a Know Find then closes).
+  useReadOnLeave(find, useMemo(() => readTargets(find, messages, lead), [find, messages, lead]))
   // With a selection, the buttons act on it and say so; otherwise on this Find.
   const bulk = selectedCount > 0
   const cannot = bulk ? (selectedOpen ? null : 'None of the selected Finds is open or snoozed') : open ? null : `Already ${status?.toLowerCase() ?? find.status}`
@@ -324,12 +327,12 @@ function FindDetail({ find, selectedCount, selectedOpen, whyOpen, onWhy, onResol
         }
         actions={
           <>
-            <Button size="sm" icon={<Check />} onClick={onResolve} disabledReason={cannot} title={`Mark as dealt with (${keyHint('resolve')}). Nothing changes in Gmail.`}>
+            <Button size="sm" icon={<Check />} onClick={onResolve} disabledReason={cannot} title={`Mark as dealt with (${keyHint('resolve')}); its mail is marked read.`}>
               {targetLabel('Resolve', selectedCount)}
             </Button>
             {bulk || open ? <SnoozeMenu onPick={onSnooze} trigger={<Button size="sm" icon={<Clock />} title={`Snooze (${keyHint('snooze')})`}>{targetLabel('Snooze', selectedCount)}</Button>} /> : null}
             <RetypeMenu current={find.findType} onPick={onRetype} trigger={<Button size="sm" icon={<Tag />} title={`Change the type of this Find (${keyHint('retype')})`}>Retype</Button>} />
-            <Button size="sm" icon={<XCircle />} onClick={onDismiss} disabledReason={cannot} title={`Close it and tell Riddle it should not have been raised (${keyHint('dismiss')}). Nothing changes in Gmail.`}>
+            <Button size="sm" icon={<XCircle />} onClick={onDismiss} disabledReason={cannot} title={`Close it and tell Riddle it should not have been raised (${keyHint('dismiss')}); its mail is marked read.`}>
               {targetLabel('Not important', selectedCount)}
             </Button>
             <Button size="sm" variant="ghost" icon={<HelpCircle />} onClick={onWhy} aria-pressed={whyOpen} title={`Open or close the explanation drawer (${keyHint('why')})`}>

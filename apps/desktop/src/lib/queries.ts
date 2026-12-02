@@ -51,6 +51,12 @@ export function useMailPlaces() {
   return useQuery({ queryKey: [...qk.places, digId], queryFn: () => api.mailPlaces(digId), staleTime: 30_000 })
 }
 
+/** Unread mail behind the rail's mail entries, for the selected account (or all). */
+export function useUnreadCounts() {
+  const digId = useUi((s) => s.digId)
+  return useQuery({ queryKey: [...qk.unreadCounts, digId], queryFn: () => api.unreadCounts(digId), staleTime: 30_000 })
+}
+
 /** The Outbox: scheduled drafts across accounts, soonest first; the mail column's row and the Outbox list share it. */
 export function useScheduled() {
   return useQuery({ queryKey: qk.scheduled, queryFn: api.listScheduled, staleTime: 15_000 })

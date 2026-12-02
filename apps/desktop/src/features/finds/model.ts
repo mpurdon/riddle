@@ -89,6 +89,7 @@ const RESOLVED_BY: Record<ResolvedBy, string> = {
   thread_state: 'by your reply',
   temporal: 'when its date passed',
   director: 'by the Director',
+  read: 'when you read it',
 }
 
 /** "Resolved by your reply", "Dismissed by you", "Snoozed until Tue 8:00", "Expired". */

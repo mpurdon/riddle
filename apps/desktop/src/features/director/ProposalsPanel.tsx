@@ -10,6 +10,12 @@
  * an Action with an optional one-line reason typed in place, keys 1 / 2 / 3
  * act only on the card the person selected, and nothing autofocuses Apply.
  * Adjust hands the text to the Mesh editor and leaves the proposal pending.
+ *
+ * On a conversation's page the panel lists that conversation's proposals;
+ * the rest fold under one line that says where they came from, and each
+ * says so on its card. Every pending proposal had been listed under
+ * whatever conversation was open, so cards another conversation (or the
+ * dev bridge) made read as this one's (2 Dec 2026).
  */
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -47,6 +53,24 @@ export interface MeshDraftState {
 /** The conversation a Director proposal belongs to; null for any other principal. */
 const conversationOf = (p: PendingAction): string | null => (p.principal.kind === 'director' ? p.principal.conversation_id : null)
 
+/** Where a proposal came from, for a card not made by the conversation on screen. */
+export function originOf(p: PendingAction, conversationId: string | undefined): string | null {
+  switch (p.principal.kind) {
+    case 'director':
+      return p.principal.conversation_id === conversationId ? null : conversationId ? 'From another conversation' : null
+    case 'expedition':
+      return 'From an Expedition'
+    case 'mcp':
+      return 'From an MCP client'
+    case 'sift':
+    case 'temporal':
+    case 'system':
+      return 'From Riddle’s own automation'
+    default:
+      return null
+  }
+}
+
 /**
  * Apply every proposal of one turn in order, stopping at the first
  * failure. The click is the approval for the batch: the Action layer still
@@ -71,7 +95,12 @@ export function ProposalsPanel() {
   const { conversationId } = useParams()
   const { run, apply } = useAction()
   const composer = useComposerActions()
-  const items = pending.data ?? []
+  const all = pending.data ?? []
+  const [showElsewhere, setShowElsewhere] = useState(false)
+  // On a conversation's page, its own proposals; the rest behind a fold.
+  const here = conversationId ? all.filter((p) => conversationOf(p) === conversationId) : all
+  const elsewhere = conversationId ? all.filter((p) => conversationOf(p) !== conversationId) : []
+  const items = showElsewhere ? [...here, ...elsewhere] : here
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [decliningId, setDecliningId] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -85,13 +114,14 @@ export function ProposalsPanel() {
     if (!creations.data) return creations.error ? false : null
     return creations.data.items.some((a) => a.actor === 'director' && a.affected.some((e) => e.kind === 'draft' && e.id === draftId))
   }
-  // Apply all: the proposals of one conversation, this page's when it has them, oldest first.
+  // Apply all: the proposals of one conversation, oldest first.
   const groups = new Map<string, PendingAction[]>()
-  for (const p of items) {
+  for (const p of all) {
     const c = conversationOf(p)
     if (c) groups.set(c, [...(groups.get(c) ?? []), p])
   }
-  const groupId = conversationId && (groups.get(conversationId)?.length ?? 0) >= 2 ? conversationId : ([...groups.entries()].find(([, g]) => g.length >= 2)?.[0] ?? null)
+  // On a conversation's page only its own batch; another's is applied from its own page.
+  const groupId = conversationId ? ((groups.get(conversationId)?.length ?? 0) >= 2 ? conversationId : null) : ([...groups.entries()].find(([, g]) => g.length >= 2)?.[0] ?? null)
   const group = groupId ? [...(groups.get(groupId) ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : []
 
   useEffect(() => {
@@ -183,11 +213,11 @@ export function ProposalsPanel() {
       </section>
     )
   }
-  if (!items.length) return null
+  if (!all.length) return null
   return (
     <section aria-label="Proposals" className="max-h-[45vh] shrink-0 overflow-auto border-t border-line bg-sand/40 px-6 py-3">
       <div className="mb-2 flex items-center gap-2 text-2xs font-semibold uppercase tracking-wide text-clay">
-        <MessageSquare className="size-3" /> Proposals ({items.length})
+        <MessageSquare className="size-3" /> Proposals ({here.length})
         <span className="ml-auto font-normal normal-case tracking-normal">
           Select a proposal, then <kbd>{keyHint('proposal_apply')}</kbd> Apply · <kbd>{keyHint('proposal_adjust')}</kbd> Adjust or Edit · <kbd>{keyHint('proposal_decline')}</kbd> Decline
         </span>
@@ -228,10 +258,16 @@ export function ProposalsPanel() {
             onDeclineCancel={() => setDecliningId(null)}
             onDeclineConfirm={(reason) => void declineOne(p, reason)}
             onOpenConversation={p.principal.kind === 'director' && p.principal.conversation_id !== conversationId ? () => nav(`/director/${(p.principal as { conversation_id: string }).conversation_id}`) : null}
+            origin={originOf(p, conversationId)}
           />
           ),
         )}
       </ul>
+      {elsewhere.length ? (
+        <button type="button" className={cx('text-xs text-clay hover:text-ink', here.length || showElsewhere ? 'mt-2' : '')} aria-expanded={showElsewhere} onClick={() => setShowElsewhere(!showElsewhere)} title="Proposals other conversations, Expeditions or MCP clients made. Each card says where it came from.">
+          {showElsewhere ? 'Hide' : 'Show'} {elsewhere.length} {elsewhere.length === 1 ? 'proposal' : 'proposals'} not from this conversation
+        </button>
+      ) : null}
     </section>
   )
 }
@@ -249,12 +285,14 @@ function ProposalCard({
   onDeclineCancel,
   onDeclineConfirm,
   onOpenConversation,
+  origin,
 }: {
   p: PendingAction
   selected: boolean
   onSelect: () => void
   busy: boolean
   error: unknown
+  origin: string | null
   onApply: () => void
   onAdjust: () => void
   declining: boolean
@@ -310,6 +348,7 @@ function ProposalCard({
           </dl>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-clay">
             <span>{fmtRelative(p.createdAt)}</span>
+            {origin ? <span>· {origin}</span> : null}
             {onOpenConversation ? (
               <button type="button" className="text-ochre hover:underline" onClick={onOpenConversation}>
                 Open the conversation

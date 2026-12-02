@@ -19,6 +19,7 @@ pub mod domains;
 pub mod engine;
 pub mod events;
 pub mod facts_refresh;
+pub mod find_reading;
 pub mod live;
 pub mod mail_state;
 pub mod notify;

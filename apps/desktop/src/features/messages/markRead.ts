@@ -8,12 +8,18 @@
  * reading what Riddle hid is review, not reading. The Action is the same
  * `mark_read` the ⇧I key runs, silent and without Undo; the row's bold
  * drops in place (`useAction` patches `labels`) before any refetch.
+ *
+ * Reading the last unread message of a Know Find closes it
+ * (`riddle_app::find_reading`). That one is not silent: something left the
+ * Finds list without a key being pressed, so a toast names it, with Undo.
  */
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
+import type { ActionOutcome } from '@/bindings/ActionOutcome'
 import type { Disposition } from '@/bindings/Disposition'
 import type { MarkReadAfter } from '@/bindings/MarkReadAfter'
 import { useSettings } from '@/lib/queries'
-import { useAction } from '@/lib/useAction'
+import { toast } from '@/lib/stores'
+import { useAction, useLastUndoable } from '@/lib/useAction'
 
 export type { MarkReadAfter }
 
@@ -72,6 +78,7 @@ export interface OpenMessage {
 export function useMarkReadOnOpen(target: OpenMessage | null, ready: boolean, review = false): void {
   const settings = useSettings()
   const { run } = useAction()
+  const findsDone = useFindsDoneToast()
   const delay = dwellMs(markReadAfterOf(settings.data))
   const unread = !!target && target.labels.includes('UNREAD')
   const hidden = !!target && isReviewDisposition(target.disposition)
@@ -99,9 +106,11 @@ export function useMarkReadOnOpen(target: OpenMessage | null, ready: boolean, re
     timer.current = setTimeout(() => {
       timer.current = null
       // Silent both ways: a failure leaves the row bold, which is the truth, and says nothing.
-      void run('mark_read', { digId, messageIds: [id] }, { digId, successToast: false, offerUndo: false, skipInvalidate: false, toastErrors: false }).catch(() => {})
+      void run('mark_read', { digId, messageIds: [id] }, { digId, successToast: false, offerUndo: false, skipInvalidate: false, toastErrors: false })
+        .then(findsDone)
+        .catch(() => {})
     }, delay)
-  }, [digId, id, ready, review, delay, unread, hidden, run])
+  }, [digId, id, ready, review, delay, unread, hidden, run, findsDone])
   // Leaving the view cancels a dwell still running.
   useEffect(() => () => cancelTimer(timer), [])
 }
@@ -109,4 +118,40 @@ export function useMarkReadOnOpen(target: OpenMessage | null, ready: boolean, re
 function cancelTimer(timer: { current: ReturnType<typeof setTimeout> | null }): void {
   if (timer.current !== null) clearTimeout(timer.current)
   timer.current = null
+}
+
+/** The Know Finds a `mark_read` closed, as its outcome names them. */
+export function findsDoneOf(outcome: Pick<ActionOutcome, 'result'> | null | undefined): { id: string; title: string }[] {
+  const v = outcome?.result && typeof outcome.result === 'object' ? (outcome.result as Record<string, unknown>).findsDone : undefined
+  return Array.isArray(v) ? v.filter((f): f is { id: string; title: string } => !!f && typeof f.id === 'string' && typeof f.title === 'string') : []
+}
+
+/**
+ * The toast for a read that closed Know Finds, with Undo (the mail unread
+ * again, the Find open again) and `u` pointed at it. Nothing when the read
+ * closed none.
+ */
+export function useFindsDoneToast(): (outcome: ActionOutcome | null) => void {
+  const { run } = useAction()
+  return useCallback(
+    (outcome: ActionOutcome | null) => {
+      const done = findsDoneOf(outcome)
+      const activityId = outcome?.activityId
+      if (!done.length || !activityId) return
+      useLastUndoable.getState().set(activityId)
+      const one = done.length === 1
+      toast(one ? `Done: “${done[0].title}”` : `${done.length} Know Finds done`, {
+        kind: 'success',
+        body: one ? 'You read it, so it moved to Done. Marking it unread brings it back.' : 'You read them, so they moved to Done. Marking one unread brings it back.',
+        action: {
+          label: 'Undo',
+          onClick: async () => {
+            await run('undo_activity', { activityId }, { successToast: 'Undone' })
+            if (useLastUndoable.getState().lastActivityId === activityId) useLastUndoable.getState().set(null)
+          },
+        },
+      })
+    },
+    [run],
+  )
 }

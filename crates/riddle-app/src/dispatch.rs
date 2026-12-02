@@ -130,6 +130,7 @@ pub const COMMANDS: &[&str] = &[
     "director_comparisons",
     "list_labels",
     "mail_places",
+    "unread_counts",
     "list_conversations",
     "director_audit",
     "list_proposals",
@@ -352,7 +353,7 @@ pub async fn call(app: &Arc<App>, command: &str, args: Value) -> Result<Value> {
             serde_json::to_value(app.runtime.invoke(inv).await?)?
         }
         "list_actions" => serde_json::to_value(app.runtime.list_actions())?,
-        "list_pending" => serde_json::to_value(repo::pending::list_pending(&index)?)?,
+        "list_pending" => serde_json::to_value(repo::pending::list_proposals(&index)?)?,
         "dev_armed" => json!(app.runtime.is_armed()),
         "mailbox_writes" => serde_json::to_value(app.mailbox_writes()?)?,
         "comparison_overview" => serde_json::to_value(app.comparison_overview()?)?,
@@ -364,6 +365,9 @@ pub async fn call(app: &Arc<App>, command: &str, args: Value) -> Result<Value> {
         )?)?,
         "mail_places" => {
             serde_json::to_value(app.mail_places(opt::<DigId>(&args, "digId").as_ref())?)?
+        }
+        "unread_counts" => {
+            serde_json::to_value(app.unread_counts(opt::<DigId>(&args, "digId").as_ref())?)?
         }
         "list_labels" => {
             let dig: Option<DigId> = args

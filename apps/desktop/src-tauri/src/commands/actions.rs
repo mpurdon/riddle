@@ -34,7 +34,7 @@ pub async fn list_actions(state: State<'_, AppState>) -> Result<Vec<ActionMeta>>
 
 #[tauri::command]
 pub async fn list_pending(state: State<'_, AppState>) -> Result<Vec<PendingAction>> {
-    repo::pending::list_pending(&state.stores().index())
+    repo::pending::list_proposals(&state.stores().index())
 }
 
 #[tauri::command]

@@ -126,3 +126,4 @@ Output tokens 1,083,416 (of which 650,721 estimated for subagents), fresh input 
 | 67 | feat(mail): right-click a place in the mail column to open it, pin it or mark it all read (mark_place_read) | 90 | 20899 | 4764694 | 36 | 0 |
 | 68 | feat: the daily driver: fast actions, files in and out, a rich composer, undo send and send later, adaptive polling, Mac polish, and the Director for all of it | 46912 | 1031609 | 167901803 | 676 | 9 |
 | 69 | feat(director): a proposal that cannot work is refused when it is made, and one that fails at Apply goes back to the Director for a corrected card marked New | 2454 | 73963 | 19900608 | 107 | 0 |
+| 70 | feat(mail): read once: closing a Find reads its mail, reading a Know Find closes it, e is Done; CI failures are one Find per branch; unread counts in the rail; Proposals only lists proposals | 538 | 172293 | 49507480 | 266 | 1 |

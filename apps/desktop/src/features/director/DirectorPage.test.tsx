@@ -46,9 +46,9 @@ function seedProposal(): PendingAction {
   return p
 }
 
-function renderDirector() {
+function renderDirector(hash = '#/director') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  window.location.hash = '#/director'
+  window.location.hash = hash
   render(
     <QueryClientProvider client={qc}>
       <App />
@@ -271,5 +271,38 @@ describe('the two-step dialog', () => {
     expect(within(dialog).queryByText('Confirm')).toBeNull()
     fireEvent.click(within(dialog).getByText('Add to Never Hidden'))
     expect(onConfirm).toHaveBeenCalledOnce()
+  })
+})
+
+describe('the Proposals panel', () => {
+  it('on a conversation’s page lists its own proposals and folds the rest under a line that says they are not from it', async () => {
+    resetMockState()
+    registerMocks()
+    const conv = mockState().conversations[0].id
+    const mine = { ...seedProposal(), id: 'pend_mine', principal: { kind: 'director' as const, conversation_id: conv, read_untrusted: false } }
+    mockState().pending.set(mine.id, mine)
+    renderDirector(`#/director/${conv}`)
+    const panel = await screen.findByRole('region', { name: 'Proposals' })
+    await waitFor(() => expect(within(panel).getAllByRole('listitem')).toHaveLength(1))
+    expect(within(panel).getByText(/Proposals \(1\)/)).toBeTruthy()
+    const fold = within(panel).getByRole('button', { name: 'Show 1 proposal not from this conversation' })
+    fireEvent.click(fold)
+    await waitFor(() => expect(within(panel).getAllByRole('listitem')).toHaveLength(2))
+    expect(within(panel).getByText('· From another conversation')).toBeTruthy()
+    expect(within(panel).getByRole('button', { name: 'Open the conversation' })).toBeTruthy()
+  })
+
+  it('does not list a confirmation the person’s own request is waiting on as a proposal', async () => {
+    resetMockState()
+    registerMocks()
+    const held = { ...seedProposal(), id: 'pend_held', principal: { kind: 'user' as const } }
+    mockState().pending.clear()
+    mockState().pending.set(held.id, held)
+    renderDirector()
+    await screen.findByLabelText('Message to the Director')
+    await new Promise((r) => setTimeout(r, 50))
+    expect(screen.queryByRole('region', { name: 'Proposals' })).toBeNull()
+    // Still stored, so its own confirm can find it.
+    expect(mockState().pending.has('pend_held')).toBe(true)
   })
 })

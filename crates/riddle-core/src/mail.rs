@@ -152,6 +152,9 @@ pub struct MessageSummary {
     pub has_attachments: bool,
     pub disposition: Option<crate::classification::Disposition>,
     pub strata: Vec<String>,
+    /// The open or snoozed Find this message belongs to, filled by the
+    /// list reads from the index: a row that knows it can close its Find
+    /// where it is read. Null once the Find is closed.
     pub find_id: Option<crate::ids::FindId>,
     /// True when `disposition` is a Shadow proposal (listed with
     /// `include_shadow`), not a decision that applied.

@@ -1,7 +1,9 @@
 //! Pending (unconfirmed) actions and idempotency keys (§51, §52).
 
 use crate::{from_json, from_ts, now_ts, to_json, Store};
-use riddle_core::{ActivityId, PendingAction, ProposalOutcome, ProposalRecord, ProposalRevision};
+use riddle_core::{
+    ActivityId, PendingAction, Principal, ProposalOutcome, ProposalRecord, ProposalRevision,
+};
 use riddle_errors::Result;
 use rusqlite::{params, OptionalExtension};
 
@@ -136,6 +138,20 @@ pub fn list_pending(store: &Store) -> Result<Vec<PendingAction>> {
             .collect();
         rows
     })
+}
+
+/// The proposals waiting on the person: what the Director, an Expedition,
+/// automation or an MCP client asked for. A confirmation the person's own
+/// request is waiting on (the app's dialog, the CLI or the dev bridge
+/// without `--yes`) is stored here too, so that its confirm can be matched,
+/// but it is no proposal; listed with them, two held `install_pack` calls
+/// from the bridge sat in a Director conversation's Proposals as if that
+/// conversation had made them, and in the rail's count (2 Dec 2026).
+pub fn list_proposals(store: &Store) -> Result<Vec<PendingAction>> {
+    Ok(list_pending(store)?
+        .into_iter()
+        .filter(|p| !matches!(p.principal, Principal::User | Principal::Cli))
+        .collect())
 }
 
 pub fn remove_pending(store: &Store, id: &str) -> Result<()> {

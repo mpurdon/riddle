@@ -3,6 +3,12 @@
  * Home/End jump, Enter opens, x selects. The selected row is kept in view.
  * `onCursor` fires when the cursor lands on a row, which is how a list
  * with a preview pane shows the row without opening it.
+ *
+ * The cursor follows its row, not its position. It was an index, so new
+ * mail arriving at the top moved the Inbox cursor onto another message, and
+ * a Know Find closing as read when the person moved on to the next one
+ * pulled the cursor one further (2 Dec 2026). When the row itself leaves,
+ * the cursor stays where it was and the next row takes it, as before.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useShortcuts } from './useShortcuts'
@@ -11,7 +17,7 @@ export function useListNav<T extends { id: string }>(
   items: T[],
   opts: { onOpen?: (item: T) => void; onCursor?: (item: T) => void; enabled?: boolean; multi?: boolean } = {},
 ) {
-  const [cursor, setCursor] = useState(0)
+  const [cursor, setCursorIndex] = useState(0)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const itemsRef = useRef(items)
   itemsRef.current = items
@@ -19,9 +25,24 @@ export function useListNav<T extends { id: string }>(
   optsRef.current = opts
   const cursorRef = useRef(cursor)
   cursorRef.current = cursor
+  /** The id of the row under the cursor, as of the last time the person moved it or the list changed. */
+  const rowRef = useRef<string | null>(items[0]?.id ?? null)
+  const setCursor = useCallback((i: number) => {
+    rowRef.current = itemsRef.current[i]?.id ?? null
+    setCursorIndex(i)
+  }, [])
   useEffect(() => {
-    if (cursor >= items.length) setCursor(Math.max(0, items.length - 1))
-  }, [items.length, cursor])
+    const id = rowRef.current
+    const at = id === null ? -1 : items.findIndex((it) => it.id === id)
+    if (at >= 0) {
+      if (at !== cursorRef.current) setCursorIndex(at)
+      return
+    }
+    // The row left (or there was none): the cursor keeps its place and the row now there takes it.
+    const c = Math.max(0, Math.min(cursorRef.current, items.length - 1))
+    if (c !== cursorRef.current) setCursorIndex(c)
+    rowRef.current = items[c]?.id ?? null
+  }, [items])
   const current = items[cursor] ?? null
   const toggle = useCallback((id: string) => {
     setSelected((s) => {
@@ -40,7 +61,7 @@ export function useListNav<T extends { id: string }>(
     setCursor(c)
     const it = list[c]
     if (it) optsRef.current.onCursor?.(it)
-  }, [])
+  }, [setCursor])
   useShortcuts(
     'list',
     {

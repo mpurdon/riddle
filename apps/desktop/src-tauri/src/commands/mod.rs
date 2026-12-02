@@ -50,6 +50,7 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         reads::get_user_profile,
         reads::list_labels,
         reads::mail_places,
+        reads::unread_counts,
         reads::read_trace,
         reads::recent_traces,
         reads::usage_summary,

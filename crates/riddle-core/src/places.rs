@@ -129,6 +129,24 @@ pub struct MailPlaces {
     pub labels: Vec<MailPlace>,
 }
 
+/// Unread mail behind each of the rail's mail entries, counted as the page
+/// it opens lists it: the Inbox is all mail, Priority the person's chosen
+/// criteria, Spoil without what a newer message of its series superseded,
+/// Contamination all of it. The number is the bold rows waiting there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnreadCounts {
+    #[ts(type = "number")]
+    pub priority: u64,
+    #[ts(type = "number")]
+    pub inbox: u64,
+    #[ts(type = "number")]
+    pub spoil: u64,
+    #[ts(type = "number")]
+    pub contamination: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

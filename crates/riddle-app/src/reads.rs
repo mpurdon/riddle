@@ -8,6 +8,9 @@ use riddle_store::repo;
 use riddle_store::repo::messages::MessageFilter;
 use std::collections::HashMap;
 
+/// Gmail's label for mail not yet read.
+const UNREAD: &str = "UNREAD";
+
 /// `rule_check:<mesh id>:<message id>` = `right` | `wrong`.
 pub const GRADE_PREFIX: &str = "rule_check:";
 
@@ -295,15 +298,22 @@ impl App {
         dig_id: Option<&DigId>,
         page: &PageRequest,
     ) -> Result<Page<MessageSummary>> {
-        let settings = self
-            .services
-            .require::<riddle_settings::SettingsStore>()?
-            .settings();
-        let chosen = settings.priority_inbox;
         let digs = match dig_id {
             Some(d) => vec![self.dig(d)?],
             None => self.list_digs()?,
         };
+        let priority = self.priority_filter()?;
+        self.merge_messages(&digs, priority, page)
+    }
+
+    /// The Priority inbox's filter for one Dig: the chosen Strata, labels
+    /// and importance, and the sources of that Dig's qualifying open Finds.
+    fn priority_filter(&self) -> Result<impl Fn(&Dig) -> MessageFilter> {
+        let chosen = self
+            .services
+            .require::<riddle_settings::SettingsStore>()?
+            .settings()
+            .priority_inbox;
         let mut by_dig: HashMap<DigId, Vec<MessageId>> = HashMap::new();
         for (dig, message) in repo::finds::open_source_ids(
             &self.stores.index(),
@@ -312,19 +322,56 @@ impl App {
         )? {
             by_dig.entry(dig).or_default().push(message);
         }
-        self.merge_messages(
-            &digs,
-            |dig| MessageFilter {
-                priority: Some(repo::messages::PriorityCriteria {
-                    strata: chosen.strata.clone(),
-                    labels: chosen.labels.clone(),
-                    message_ids: by_dig.get(&dig.id).cloned().unwrap_or_default(),
-                    min_importance: chosen.min_importance,
-                }),
-                ..Default::default()
-            },
-            page,
-        )
+        Ok(move |dig: &Dig| MessageFilter {
+            priority: Some(repo::messages::PriorityCriteria {
+                strata: chosen.strata.clone(),
+                labels: chosen.labels.clone(),
+                message_ids: by_dig.get(&dig.id).cloned().unwrap_or_default(),
+                min_importance: chosen.min_importance,
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// Unread mail behind the rail's Priority, Inbox, Spoil and
+    /// Contamination, for one account or every enabled one: each counted
+    /// with the filter its page lists by, plus UNREAD, so the number is the
+    /// bold rows the page shows.
+    pub fn unread_counts(&self, dig_id: Option<&DigId>) -> Result<UnreadCounts> {
+        let digs = match dig_id {
+            Some(d) => vec![self.dig(d)?],
+            None => self.list_digs()?,
+        };
+        let unread = |f: MessageFilter| MessageFilter {
+            label: Some(UNREAD.to_string()),
+            ..f
+        };
+        let count = |filter_for: &dyn Fn(&Dig) -> MessageFilter| -> Result<u64> {
+            let one = PageRequest {
+                cursor: None,
+                limit: Some(1),
+            };
+            let mut n = 0;
+            for d in &digs {
+                let store = self.stores.dig(&d.id)?;
+                n += repo::messages::list(&store, &d.id, &unread(filter_for(d)), &one)?
+                    .total
+                    .unwrap_or(0);
+            }
+            Ok(n)
+        };
+        let priority = self.priority_filter()?;
+        let disposition = |kind: &str, superseded: Option<bool>| MessageFilter {
+            disposition: Some(kind.to_string()),
+            superseded,
+            ..Default::default()
+        };
+        Ok(UnreadCounts {
+            priority: count(&priority)?,
+            inbox: count(&|_| MessageFilter::default())?,
+            spoil: count(&|_| disposition("spoil", Some(false)))?,
+            contamination: count(&|_| disposition("contamination", None))?,
+        })
     }
 
     /// One page across Digs, newest first, with the filter built per Dig.
@@ -338,7 +385,8 @@ impl App {
     ) -> Result<Page<MessageSummary>> {
         if digs.len() == 1 {
             let store = self.stores.dig(&digs[0].id)?;
-            return repo::messages::list(&store, &digs[0].id, &filter_for(&digs[0]), page);
+            let p = repo::messages::list(&store, &digs[0].id, &filter_for(&digs[0]), page)?;
+            return Ok(self.with_open_finds(p));
         }
         let mut items = Vec::new();
         let mut total = 0u64;
@@ -351,12 +399,34 @@ impl App {
         items.sort_by_key(|m| std::cmp::Reverse(m.date));
         let limit = page.limit() as usize;
         items.truncate(limit);
-        Ok(Page::from_offset(
+        Ok(self.with_open_finds(Page::from_offset(
             items,
             page.offset(),
             page.limit(),
             Some(total),
-        ))
+        )))
+    }
+
+    /// Each row's open Find, from the index, so a list can close the Find
+    /// where its mail is read: the Inbox's `e` on a Find's message resolves
+    /// it instead of re-deciding the message as Filed. A failed lookup
+    /// leaves the rows as they were; the list still shows.
+    fn with_open_finds(&self, mut page: Page<MessageSummary>) -> Page<MessageSummary> {
+        let ids: Vec<MessageId> = page.items.iter().map(|m| m.id.clone()).collect();
+        match repo::finds::open_for_messages(&self.stores.index(), &ids) {
+            Ok(open) => {
+                for m in &mut page.items {
+                    m.find_id = open.get(&m.id).cloned();
+                }
+            }
+            Err(e) => riddle_observability::rwarn!(
+                riddle_observability::Category::App,
+                "could not look up the open Finds of {} rows: {}",
+                ids.len(),
+                e.message
+            ),
+        }
+        page
     }
 
     pub fn get_message(&self, dig_id: &DigId, id: &MessageId) -> Result<Message> {

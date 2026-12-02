@@ -1,6 +1,6 @@
 id = "developer-github"
 name = "GitHub"
-version = 4
+version = 5
 area = "Developer"
 summary = "Reviews you were asked for personally (at low importance when a bot such as Dependabot asked), failed Actions runs, assignments and admin requests become Finds; team review requests and new pull requests are Filed; approvals, merges, bot comments and pushes are set aside."
 band = "specific"
@@ -24,6 +24,11 @@ default = ["dependabot[bot]", "renovate[bot]"]
 # 2026). v4 moves both to the Engineering pack, so an account without
 # GitHub still gets them (18 Oct 2026); that pack takes the Mesh over on
 # install, and reinstalling this one leaves it alone.
+#
+# v5: a failed Actions run replaces the earlier failures of the same
+# workflow and branch (`Replaces: same subject`; the commit in the subject
+# reads as a number). A scheduled job failing on one commit raised 811
+# Finds in 30 days, one per run, 42 open at once (2 Dec 2026).
 
 [[meshes]]
 rank = 10
@@ -46,7 +51,7 @@ WHEN sender_domain CONTAINS "github.com"
     ELSE IF github_event = review_requested_you
         → Find: Review + Stratum: Engineering
     ELSE IF github_event = run_failed
-        → Find: Do + Stratum: Engineering + Expires: 2d
+        → Find: Do + Stratum: Engineering + Expires: 2d + Replaces: same subject
     ELSE IF github_event = changes_requested AND github_reason = author
         → Find: Do + Stratum: Engineering
     ELSE IF github_event = review_requested_team OR github_event = opened

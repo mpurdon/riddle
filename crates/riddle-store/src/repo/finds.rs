@@ -65,6 +65,39 @@ pub fn open_in_series(store: &Store, key: &str) -> Result<Vec<Find>> {
     })
 }
 
+/// The open or snoozed Find each of these messages belongs to, the newest
+/// when there are several, for a page of message rows: a row that knows
+/// its Find can close it where it is read (`MessageSummary::find_id`).
+pub fn open_for_messages(
+    store: &Store,
+    messages: &[MessageId],
+) -> Result<std::collections::HashMap<MessageId, FindId>> {
+    let mut out = std::collections::HashMap::new();
+    if messages.is_empty() {
+        return Ok(out);
+    }
+    store.read(|c| {
+        // SQLite's default variable limit is far above a page of rows.
+        let marks = vec!["?"; messages.len()].join(",");
+        let mut st = c.prepare(&format!(
+            "SELECT s.message_id, f.id FROM finds f JOIN find_sources s ON s.find_id = f.id
+             WHERE f.status IN ('open', 'snoozed') AND s.message_id IN ({marks})
+             ORDER BY f.created_at ASC"
+        ))?;
+        let rows = st.query_map(
+            rusqlite::params_from_iter(messages.iter().map(|m| m.as_str())),
+            |r| Ok((MessageId(r.get(0)?), FindId(r.get(1)?))),
+        )?;
+        for row in rows {
+            // Ascending, so the newest Find wins the insert.
+            let (m, f) = row?;
+            out.insert(m, f);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 pub fn for_message(store: &Store, message: &MessageId) -> Result<Vec<Find>> {
     store.read(|c| {
         let mut st = c.prepare("SELECT f.json FROM finds f JOIN find_sources s ON s.find_id = f.id WHERE s.message_id = ?1 ORDER BY f.created_at DESC")?;

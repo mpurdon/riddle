@@ -17,12 +17,18 @@
  * Sixteen entries had met someone who wanted to read their mail (17 Oct
  * 2026). Nothing is removed: every route stays registered, and the footer
  * offers the rest with one click.
+ *
+ * Mail entries carry their unread count as a plain number, as the mail
+ * column does, so the rail reads like Gmail's (2 Dec 2026): the count is
+ * the bold rows the page opens on. Pills stay for what needs you (Finds,
+ * Unresolved, proposals). Spoil and Contamination show theirs quieter,
+ * since that mail was set aside on purpose and its unread is no backlog.
  */
 import { NavLink, useLocation } from 'react-router-dom'
 import { Activity, AlertTriangle, Archive, ClipboardCheck, Compass, FlaskConical, Funnel, Inbox, Layers, Lightbulb, ListChecks, MessageSquare, Package, Radio, Settings, Star, Sunrise, Tag, Wrench } from 'lucide-react'
-import { cx, num } from '@/lib/format'
+import { cx, fmtInt, num } from '@/lib/format'
 import { DEFAULT_LEVEL, useLlmConfigured, useSetLevel, type UiLevel } from '@/lib/level'
-import { useSettings, useSummary, useDevInfo, usePending } from '@/lib/queries'
+import { useSettings, useSummary, useDevInfo, usePending, useUnreadCounts } from '@/lib/queries'
 import { keyHint } from '@/lib/shortcuts'
 
 interface Item {
@@ -35,6 +41,9 @@ interface Item {
   key?: string
   count?: number | null
   tone?: 'ok' | 'warn'
+  /** Unread mail behind a mail entry; `quiet` for mail set aside on purpose. */
+  unread?: number | null
+  quiet?: boolean
   /** Routes besides `to` that light this entry: the tabs an Essentials entry folds together. */
   also?: string[]
 }
@@ -51,6 +60,7 @@ export function Rail() {
   const summary = useSummary()
   const dev = useDevInfo()
   const pending = usePending()
+  const unread = useUnreadCounts().data
   const llm = useLlmConfigured()
   const setLevel = useSetLevel()
   const { pathname } = useLocation()
@@ -61,6 +71,7 @@ export function Rail() {
   const level: UiLevel | null = settings.data?.uiLevel ?? (settings.error ? DEFAULT_LEVEL : null)
   const s = summary.data
   const findsOpen = s ? num(s.findsOpen) : null
+  const setAside = unread ? unread.spoil + unread.contamination : null
 
   const director: Item = { to: '/director', label: 'Director', icon: <MessageSquare />, gloss: 'Ask about your mail, or let it propose a rule change. Proposals wait for your approval.', key: 'go_director', count: proposals || null, tone: 'warn' }
 
@@ -70,8 +81,8 @@ export function Rail() {
       items: [
         { to: '/', label: 'Today', icon: <Sunrise />, gloss: 'Since yesterday: what needs you, what Riddle filed, what it could not decide.', key: 'go_summary' },
         { to: '/finds', label: 'Needs you', icon: <Lightbulb />, gloss: 'Mail that needs something from you, each with why; and what Riddle could not decide, which is never hidden.', key: 'go_finds', count: findsOpen, tone: 'ok', also: ['/unresolved'] },
-        { to: '/inbox', label: 'Mail', icon: <Inbox />, gloss: 'Everything, newest first, with what Riddle decided about each message. Priority is the mail you chose to see first.', key: 'go_inbox', also: ['/priority'] },
-        { to: '/spoil', label: 'Set aside', icon: <Archive />, gloss: 'Low-value and untrusted mail, kept and searchable, never deleted. Restore anything with one key.', key: 'go_spoil', also: ['/contamination'] },
+        { to: '/inbox', label: 'Mail', icon: <Inbox />, gloss: 'Everything, newest first, with what Riddle decided about each message. Priority is the mail you chose to see first.', key: 'go_inbox', also: ['/priority'], unread: unread?.inbox },
+        { to: '/spoil', label: 'Set aside', icon: <Archive />, gloss: 'Low-value and untrusted mail, kept and searchable, never deleted. Restore anything with one key.', key: 'go_spoil', also: ['/contamination'], unread: setAside, quiet: true },
         ...(llm ? [director] : []),
         { to: '/settings', label: 'Settings', icon: <Settings />, gloss: 'Accounts, privacy, Never Hidden, what changed, and how much Riddle shows.', key: 'settings' },
       ],
@@ -90,10 +101,10 @@ export function Rail() {
     {
       title: 'Mail',
       items: [
-        { to: '/priority', label: 'Priority', icon: <Star />, gloss: 'The mail you chose to see first: starred, important, chosen Strata and high-priority Finds.' },
-        { to: '/inbox', label: 'Inbox', icon: <Inbox />, gloss: 'Everything, newest first, with what Riddle decided about each message.', key: 'go_inbox' },
-        { to: '/spoil', label: 'Spoil', icon: <Archive />, gloss: 'Low-value mail, kept and searchable, never deleted. Archived in Gmail only at Act.', key: 'go_spoil' },
-        { to: '/contamination', label: 'Contamination', icon: <AlertTriangle />, gloss: "Untrusted mail: spam, phishing, lookalike senders. Kept out of the Director's view." },
+        { to: '/priority', label: 'Priority', icon: <Star />, gloss: 'The mail you chose to see first: starred, important, chosen Strata and high-priority Finds.', unread: unread?.priority },
+        { to: '/inbox', label: 'Inbox', icon: <Inbox />, gloss: 'Everything, newest first, with what Riddle decided about each message.', key: 'go_inbox', unread: unread?.inbox },
+        { to: '/spoil', label: 'Spoil', icon: <Archive />, gloss: 'Low-value mail, kept and searchable, never deleted. Archived in Gmail only at Act.', key: 'go_spoil', unread: unread?.spoil, quiet: true },
+        { to: '/contamination', label: 'Contamination', icon: <AlertTriangle />, gloss: "Untrusted mail: spam, phishing, lookalike senders. Kept out of the Director's view.", unread: unread?.contamination, quiet: true },
       ],
     },
     {
@@ -138,12 +149,13 @@ export function Rail() {
                   to={it.to}
                   end={it.to === '/'}
                   className={({ isActive }) => cx('flex h-7 items-center gap-2 rounded-md px-2 text-sm text-ink-2 hover:bg-sand-2 hover:text-ink', (folded ?? isActive) && 'bg-sand-2 text-ink font-medium')}
-                  aria-label={it.count ? `${it.label}, ${it.count}` : it.label}
+                  aria-label={[it.label, it.count ? String(it.count) : null, it.unread ? `${fmtInt(it.unread)} unread` : null].filter(Boolean).join(', ')}
                   title={hint ? `${it.gloss} (${hint})` : it.gloss}
                 >
                   <span className="[&>svg]:size-4 text-clay">{it.icon}</span>
                   <span className="flex-1 truncate">{it.label}</span>
                   {it.count ? <span className={cx('rounded px-1 text-2xs font-medium', it.tone === 'warn' ? 'bg-ochre/15 text-ochre' : 'bg-moss/15 text-moss')}>{it.count}</span> : null}
+                  {it.unread ? <span className={cx('text-2xs tabular-nums', it.quiet ? 'text-clay' : 'font-semibold text-ink')}>{fmtInt(it.unread)}</span> : null}
                 </NavLink>
               )
             })}

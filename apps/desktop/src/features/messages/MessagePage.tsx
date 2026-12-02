@@ -10,7 +10,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { AppWindow, ArrowLeft, ChevronDown, ChevronUp, Clock, Flag, Forward, Mail, MailOpen, Printer, Reply, ReplyAll, ShieldAlert, Star, StarOff, Trash2 } from 'lucide-react'
+import { AppWindow, ArrowLeft, Check, ChevronDown, ChevronUp, Clock, Flag, Forward, Mail, MailOpen, Printer, Reply, ReplyAll, ShieldAlert, Star, StarOff, Trash2 } from 'lucide-react'
 import type { Disposition } from '@/bindings/Disposition'
 import type { Importance } from '@/bindings/Importance'
 import type { Message } from '@/bindings/Message'
@@ -92,6 +92,9 @@ export default function MessagePage() {
   const followUp = (dueAt: string | null) => m && run('set_disposition', followUpArgs(digId, messageId, dueAt), { digId })
   /** One of the message verbs on this message alone. */
   const act = (action: string, extra: Record<string, unknown> = {}) => m && run(action, { digId, messageIds: [messageId], ...extra }, { digId })
+  // `e` is Done: the open Find this message belongs to is resolved (its mail read); a message with none is archived.
+  const findId = row?.findId ?? null
+  const done = () => (findId ? run('resolve_find', { findId }, { digId }) : act('archive_messages'))
   const unread = !!m && m.labels.includes('UNREAD')
   const starred = !!m && m.labels.includes('STARRED')
   const inSpam = !!m && m.labels.includes('SPAM')
@@ -107,7 +110,7 @@ export default function MessagePage() {
   useShortcuts('messages', {
     print,
     open_window: () => void openWindow(),
-    archive: () => void act('archive_messages'),
+    archive: () => void done(),
     spoil: () => void act('move_to_spoil'),
     contamination: () => void act('mark_contamination'),
     label: () => setStrataOpen(true),
@@ -221,7 +224,12 @@ export default function MessagePage() {
             <Button size="sm" variant="ghost" onClick={() => setStrataOpen(true)} title={`Add a Stratum (${keyHint('label')})`}>
               Stratum
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => void act('archive_messages')} title={`Archive: record as Filed (${keyHint('archive')})`}>
+            {findId ? (
+              <Button size="sm" variant="primary" icon={<Check />} onClick={() => void done()} title={`Done: resolve the open Find this message belongs to and mark it read (${keyHint('archive')})`}>
+                Done
+              </Button>
+            ) : null}
+            <Button size="sm" variant="ghost" onClick={() => void act('archive_messages')} title={findId ? 'Archive: record as Filed; the Find stays open' : `Archive: record as Filed (${keyHint('archive')})`}>
               Archive
             </Button>
             <Button size="sm" variant="ghost" icon={unread ? <MailOpen /> : <Mail />} onClick={() => void act(unread ? 'mark_read' : 'mark_unread')} title={unread ? `Mark as read (${keyHint('mark_read')})` : `Mark as unread (${keyHint('mark_unread')})`}>

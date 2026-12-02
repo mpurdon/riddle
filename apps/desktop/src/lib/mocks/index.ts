@@ -35,7 +35,8 @@ export function registerMocks(): void {
   clearMocks()
   mock('invoke_action', (a) => invokeAction(state, a))
   mock('list_actions', () => listActions())
-  mock('list_pending', () => [...state.pending.values()])
+  // Proposals only: a held confirmation of the person's own request is not one.
+  mock('list_pending', () => [...state.pending.values()].filter((p) => p.principal.kind !== 'user' && p.principal.kind !== 'cli'))
 
   mock('summary', (a) => q.summary(state, opt(a, 'digId') as string | null))
   mock('trust_stats', (a) => q.trustStats(state, opt(a, 'digId') as string | null, (opt(a, 'sinceDays') as number | null) ?? 7))
@@ -109,6 +110,7 @@ export function registerMocks(): void {
   mock('signal_versions', (a) => state.signals.filter((s) => s.name === a.name).sort((x, y) => y.version - x.version))
   mock('signal_evaluations', (a) => state.traces.get(`tr_${str(a, 'messageId')}`)?.signals ?? [])
   mock('mail_places', (a) => mailPlaces(state, opt(a, 'digId') as string | null))
+  mock('unread_counts', (a) => q.unreadCounts(state, opt(a, 'digId') as string | null))
   mock('list_labels', (a) => {
     // The fixture's labels are their own names; counts come from the mail.
     const out: { digId: string; id: string; name: string; kind: string; messages: number; unread: number }[] = []

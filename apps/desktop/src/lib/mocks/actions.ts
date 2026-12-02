@@ -502,6 +502,39 @@ function findStatusExec(_state: MockState, f: Find, status: Find['status'], summ
   }
 }
 
+/** Closing a Find reads its mail (`riddle_app::find_reading`): the bold goes, the outcome names it, undo brings it back. */
+function readSources(state: MockState, f: Find, ex: Exec): Exec {
+  const ids = f.sources.map((s) => s.messageId).filter((id) => state.messages.find((m) => m.id === id)?.labels.includes('UNREAD'))
+  if (!ids.length) return ex
+  setLabels(state, ids, { remove: ['UNREAD'] })
+  ex.affected = [...(ex.affected ?? []), ...ids.map((id) => ({ kind: 'message' as const, id }))]
+  if (ex.undo?.state === 'undoable') ex.undo = { ...ex.undo, restore: { ...(ex.undo.restore as Record<string, unknown>), unread: ids } }
+  return ex
+}
+
+const openOrSnoozed = (f: Find) => f.status === 'open' || f.status === 'snoozed'
+const allSourcesRead = (state: MockState, f: Find) => f.sources.every((s) => !state.messages.find((m) => m.id === s.messageId)?.labels.includes('UNREAD'))
+
+/** The open Know Finds among these messages whose mail is all read now, resolved as read. */
+function settleKnowFinds(state: MockState, ids: string[]): Find[] {
+  const done = state.finds.filter((f) => f.findType === 'know' && openOrSnoozed(f) && f.sources.some((s) => ids.includes(s.messageId)) && allSourcesRead(state, f))
+  for (const f of done) {
+    Object.assign(f, { status: 'resolved', resolvedAt: iso(new Date()), resolvedBy: 'read', updatedAt: iso(new Date()) })
+    emitMock({ type: 'find_changed', find_id: f.id })
+  }
+  return done
+}
+
+/** The Know Finds among these messages that reading closed, open again. */
+function reopenReadFinds(state: MockState, ids: string[]): Find[] {
+  const opened = state.finds.filter((f) => f.status === 'resolved' && f.resolvedBy === 'read' && f.sources.some((s) => ids.includes(s.messageId)))
+  for (const f of opened) {
+    Object.assign(f, { status: 'open', resolvedAt: null, resolvedBy: null, updatedAt: iso(new Date()) })
+    emitMock({ type: 'find_changed', find_id: f.id })
+  }
+  return opened
+}
+
 function newMeshVersion(state: MockState, meshId: string | null, text: string, note: string | null, status: MeshStatus, createdBy: 'user' | 'director'): Mesh {
   const digIdByName = (n: string) => state.digs.find((d) => d.name.toLowerCase() === n.toLowerCase())?.id ?? null
   let parsed
@@ -566,11 +599,14 @@ function execute(state: MockState, action: string, args: Args): Exec {
       const read = action === 'mark_read'
       const hit = setLabels(state, ids, read ? { remove: ['UNREAD'] } : { add: ['UNREAD'] })
       emitMock({ type: 'messages_changed', dig_id: digId, count: u64(hit.length) })
+      // A Know Find whose mail is all read is done; unread opens one reading closed (`find_reading`).
+      const touched = read ? settleKnowFinds(state, ids) : reopenReadFinds(state, ids)
+      const named = touched.map((f) => ({ id: f.id, title: f.title }))
       return {
-        result: { marked: hit.length },
+        result: { marked: hit.length, ...(named.length ? { [read ? 'findsDone' : 'findsReopened']: named } : {}) },
         summary: `You marked ${hit.length === 1 ? `"${messageTitle(state, hit[0])}"` : plural(hit.length, 'message')} ${read ? 'read' : 'unread'}`,
-        affected: hit.map((id) => ({ kind: 'message', id })),
-        undo: { state: 'undoable', restore: { kind: read ? 'labels_add' : 'labels_remove', digId, messageIds: hit, labels: ['UNREAD'] }, label: read ? 'Mark unread again' : 'Mark read again' },
+        affected: [...hit.map((id) => ({ kind: 'message' as const, id })), ...touched.map((f) => ({ kind: 'find' as const, id: f.id }))],
+        undo: { state: 'undoable', restore: { kind: read ? 'labels_add' : 'labels_remove', digId, messageIds: hit, labels: ['UNREAD'], finds: touched.map((f) => f.id), reopen: read }, label: read ? 'Mark unread again' : 'Mark read again' },
         digId,
       }
     }
@@ -712,11 +748,11 @@ function execute(state: MockState, action: string, args: Args): Exec {
     }
     case 'resolve_find': {
       const f = findById(state, str(args, 'findId'))
-      return findStatusExec(state, f, 'resolved', `You resolved "${f.title}"`, { resolvedAt: now, resolvedBy: 'user' })
+      return readSources(state, f, findStatusExec(state, f, 'resolved', `You resolved "${f.title}"`, { resolvedAt: now, resolvedBy: 'user' }))
     }
     case 'dismiss_find': {
       const f = findById(state, str(args, 'findId'))
-      const ex = findStatusExec(state, f, 'dismissed', `You dismissed "${f.title}": not important`, { resolvedAt: now, resolvedBy: 'user' })
+      const ex = readSources(state, f, findStatusExec(state, f, 'dismissed', `You dismissed "${f.title}": not important`, { resolvedAt: now, resolvedBy: 'user' }))
       ex.why = 'Recorded as a correction: dismiss.'
       return ex
     }
@@ -1453,6 +1489,10 @@ function undoActivity(state: MockState, activityId: string): Exec {
         emitMock({ type: 'find_changed', find_id: f.id })
         affected.push({ kind: 'find', id: f.id })
       }
+      // The mail closing it read, bold again.
+      const unread = (restore.unread as string[] | undefined) ?? []
+      setLabels(state, unread, { add: ['UNREAD'] })
+      for (const id of unread) affected.push({ kind: 'message', id })
       break
     }
     case 'mesh_version': {
@@ -1559,6 +1599,14 @@ function undoActivity(state: MockState, activityId: string): Exec {
         const msg = state.messages.find((x) => x.id === id)
         if (msg) msg.labels = restore.kind === 'labels_add' ? [...new Set([...msg.labels, ...labels])] : msg.labels.filter((l) => !labels.includes(l))
         affected.push({ kind: 'message', id })
+      }
+      // The Know Finds a read closed open again; those an unread opened close again.
+      for (const fid of (restore.finds as string[] | undefined) ?? []) {
+        const f = state.finds.find((x) => x.id === fid)
+        if (!f) continue
+        Object.assign(f, restore.reopen ? { status: 'open', resolvedAt: null, resolvedBy: null } : { status: 'resolved', resolvedAt: iso(new Date()), resolvedBy: 'read' })
+        emitMock({ type: 'find_changed', find_id: f.id })
+        affected.push({ kind: 'find', id: f.id })
       }
       emitMock({ type: 'messages_changed', dig_id: String(restore.digId), count: u64(ids.length) })
       break

@@ -5,6 +5,7 @@
  * explanation all agree.
  */
 import { atPlace } from './places'
+import type { UnreadCounts } from '@/bindings/UnreadCounts'
 import type { Importance } from '@/bindings/Importance'
 import type { Disposition } from '@/bindings/Disposition'
 import type { Activity } from '@/bindings/Activity'
@@ -99,7 +100,8 @@ export function toSummary(state: MockState, m: Message, shadowOnly = false): Mes
     hasAttachments: m.attachments.length > 0,
     disposition: c?.disposition ?? null,
     strata: c?.strata ?? [],
-    findId: c?.findId ?? null,
+    // Only an open or snoozed Find, as the backend fills it (`with_open_finds`).
+    findId: c?.findId && state.finds.some((f) => f.id === c.findId && (f.status === 'open' || f.status === 'snoozed')) ? c.findId : null,
     shadow: shadowOnly && !!c?.shadow,
     shadowReview: shadowOnly ? (state.shadowReviews.get(m.id) ?? null) : null,
     importance: state.importance.get(m.id) ?? importanceOf(c?.disposition ?? null),
@@ -195,6 +197,18 @@ export function priorityInbox(state: MockState, args: { digId?: string | null; p
     })
     .sort(byDateDesc)
   return pageOf(items.map((m) => toSummary(state, m)), args.page)
+}
+
+/** Unread mail behind the rail's mail entries, each counted as its page lists it (`riddle_app` `unread_counts`). */
+export function unreadCounts(state: MockState, digId: string | null): UnreadCounts {
+  const all = { cursor: null, limit: 100_000 }
+  const n = (filter: MessageFilter) => Number(listMessages(state, { digId, filter: { ...filter, label: 'UNREAD' }, page: all }).total ?? 0)
+  return {
+    priority: priorityInbox(state, { digId, page: all }).items.filter((m) => m.labels.includes('UNREAD')).length,
+    inbox: n({}),
+    spoil: n({ disposition: 'spoil', superseded: false }),
+    contamination: n({ disposition: 'contamination' }),
+  }
 }
 
 export function search(state: MockState, args: { query: string; digId?: string | null; page?: PageRequest; shadowOnly?: boolean }): Page<MessageSummary> {

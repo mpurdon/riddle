@@ -10,6 +10,7 @@ import type { BenchOverview } from '@/bindings/BenchOverview'
 import type { BenchRow } from '@/bindings/BenchRow'
 import type { DirectorComparison } from '@/bindings/DirectorComparison'
 import type { MailPlaces } from '@/bindings/MailPlaces'
+import type { UnreadCounts } from '@/bindings/UnreadCounts'
 import type { Suggestions } from '@/bindings/Suggestions'
 import type { LabelSummary } from '@/bindings/LabelSummary'
 import type { MailboxWritesState } from '@/bindings/MailboxWritesState'
@@ -237,6 +238,8 @@ export const devArmed = () => call<boolean>('dev_armed')
 /** Each account's labels, named, with message and unread counts. */
 export const listLabels = (digId?: string | null) => call<LabelSummary[]>('list_labels', { digId: digId ?? null })
 export const mailPlaces = (digId?: string | null) => call<MailPlaces>('mail_places', { digId: digId ?? null })
+/** Unread mail behind the rail's Priority, Inbox, Spoil and Contamination. */
+export const unreadCounts = (digId?: string | null) => call<UnreadCounts>('unread_counts', { digId: digId ?? null })
 /** Model comparison (Developer → Models). */
 export const comparisonOverview = () => call<BenchOverview>('comparison_overview')
 export const comparisonRows = (limit = 50) => call<BenchRow[]>('comparison_rows', { limit })
@@ -318,6 +321,8 @@ export const qk = {
   labels: ['labels'] as const,
   /** Under `messages`, so every message Action's invalidation refreshes the column's counts too. */
   places: ['messages', 'places'] as const,
+  /** Under `messages` too: the rail's unread counts move with every message Action. */
+  unreadCounts: ['messages', 'unread_counts'] as const,
   comparison: ['comparison'] as const,
   logs: ['logs'] as const,
   logCategories: ['log_categories'] as const,

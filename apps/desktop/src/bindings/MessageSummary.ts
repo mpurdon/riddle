@@ -11,7 +11,13 @@ import type { ThreadId } from "./ThreadId";
 /**
  * The paged list row: everything a list needs and nothing a body carries.
  */
-export type MessageSummary = { id: MessageId, digId: DigId, threadId: ThreadId, subject: string, from: Address, date: string, snippet: string, labels: Array<string>, isSent: boolean, hasAttachments: boolean, disposition: Disposition | null, strata: Array<string>, findId: FindId | null, 
+export type MessageSummary = { id: MessageId, digId: DigId, threadId: ThreadId, subject: string, from: Address, date: string, snippet: string, labels: Array<string>, isSent: boolean, hasAttachments: boolean, disposition: Disposition | null, strata: Array<string>, 
+/**
+ * The open or snoozed Find this message belongs to, filled by the
+ * list reads from the index: a row that knows it can close its Find
+ * where it is read. Null once the Find is closed.
+ */
+findId: FindId | null, 
 /**
  * True when `disposition` is a Shadow proposal (listed with
  * `include_shadow`), not a decision that applied.

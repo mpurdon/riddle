@@ -254,6 +254,14 @@ pub async fn mail_places(state: State<'_, AppState>, dig_id: Option<DigId>) -> R
 }
 
 #[tauri::command]
+pub async fn unread_counts(
+    state: State<'_, AppState>,
+    dig_id: Option<DigId>,
+) -> Result<UnreadCounts> {
+    state.app.unread_counts(dig_id.as_ref())
+}
+
+#[tauri::command]
 pub async fn read_trace(
     state: State<'_, AppState>,
     dig_id: DigId,

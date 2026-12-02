@@ -12,7 +12,7 @@
  */
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Archive, Clock, Ellipsis, Flag, Layers, Mail, MailOpen, PackageX, Star, StarOff, Trash2 } from 'lucide-react'
+import { Archive, Check, Clock, Ellipsis, Flag, Layers, Mail, MailOpen, PackageX, Star, StarOff, Trash2 } from 'lucide-react'
 import type { MessageSummary } from '@/bindings/MessageSummary'
 import { fmtBy, plural } from '@/lib/format'
 import { followUpArgs } from '@/lib/selectors'
@@ -67,13 +67,38 @@ export function useMessageTriage(items: MessageSummary[]) {
       outcome: (done, failed) => outcomeOf(`${failed ? `Marked ${done} of ${done + failed}` : `Marked ${plural(done, 'message')}`} for follow-up${dueAt ? ` by ${fmtBy(dueAt)}` : ''}`, failed, 'under the header'),
       failure: (failed, total) => `${failed} of ${total} could not be marked for follow-up.`,
     })
+  /**
+   * `e`, Done. A message that belongs to an open Find has the Find resolved,
+   * which also marks its mail read; the rest are archived as before. In the
+   * Inbox `e` used to archive a Find's message, which recorded it as Filed
+   * (a correction against the rule) and left the Find open in Finds.
+   */
+  const done = async () => {
+    const ms = targets()
+    if (!ms.length) return
+    const finds = [...new Map(ms.flatMap((m) => (m.findId ? [[m.findId, m] as const] : []))).values()]
+    const rest = ms.filter((m) => !m.findId)
+    await Promise.all([
+      finds.length
+        ? runBulk(finds, {
+            action: 'resolve_find',
+            args: (m) => ({ findId: m.findId }),
+            digId: (m) => m.digId,
+            outcome: (n, failed) => outcomeOf(failed ? `Resolved ${n} of ${n + failed} Finds` : `Resolved ${plural(n, 'Find')}; their mail is read`, failed, 'under the header'),
+            failure: (failed, total) => `${failed} of ${total} Finds could not be resolved; they are still open.`,
+          })
+        : null,
+      rest.length ? runPerDig(actions, rest, 'archive_messages') : null,
+    ])
+    list.clear()
+  }
   const showWhy = () => scrollToPreviewWhy(() => list.current && open(list.current, '#why'))
   /** "Archive (cursor)" or "Archive 3 selected": the button says what it acts on. */
   const name = (verb: string) => targetLabel(verb, list.selected.size, true)
   /** ⇧S: star the targets, or unstar them when every one is starred already. */
   const star = () => bulk('star_messages', { starred: !allStarred(targets()) })
   const shortcuts: Handlers = {
-    archive: () => void bulk('archive_messages'),
+    archive: () => void done(),
     spoil: () => void bulk('move_to_spoil'),
     contamination: () => void bulk('mark_contamination'),
     label: () => targets().length && setStrataOpen(true),
@@ -102,6 +127,7 @@ export function useMessageTriage(items: MessageSummary[]) {
     open,
     targets,
     bulk,
+    done,
     star,
     followUp,
     showWhy,
@@ -124,9 +150,16 @@ export function MessageToolbar({ triage: t, digId }: { triage: MessageTriage; di
   const ms = t.targets()
   const read = allRead(ms)
   const starred = allStarred(ms)
+  // With a Find among the targets, `e` is Done and Archive is a click away; without one, `e` archives.
+  const finds = ms.filter((m) => m.findId).length
   return (
     <>
-      <Button size="sm" icon={<Archive />} onClick={() => void t.bulk('archive_messages')} title={`Archive: record as Filed (${keyHint('archive')})`}>
+      {finds ? (
+        <Button size="sm" variant="primary" icon={<Check />} onClick={() => void t.done()} title={`Done: resolve the open Find and mark its mail read${finds < ms.length ? '; the rest are archived' : ''} (${keyHint('archive')})`}>
+          {t.name('Done')}
+        </Button>
+      ) : null}
+      <Button size="sm" icon={<Archive />} onClick={() => void t.bulk('archive_messages')} title={finds ? 'Archive: record as Filed; the Find stays open' : `Archive: record as Filed (${keyHint('archive')})`}>
         {t.name('Archive')}
       </Button>
       <Button size="sm" icon={<PackageX />} onClick={() => void t.bulk('move_to_spoil')} title={`Move to Spoil (${keyHint('spoil')})`}>

@@ -2,7 +2,8 @@
 //! the person's label of the same name are one Topic, counted once per
 //! message; the other labels stay labels, empty ones included; a pin moves
 //! a place to the top; and the Inbox lists a place's mail in each account
-//! by that account's own label ids.
+//! by that account's own label ids. The rail's unread counts are each
+//! page's own filter plus UNREAD.
 
 use riddle_core::*;
 use riddle_store::repo;
@@ -203,4 +204,76 @@ async fn marking_a_place_read_clears_its_unread_mail_only_and_undo_brings_it_bac
         ids.iter().all(unread),
         "undo marks the same mail unread again"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rail_counts_the_unread_mail_each_page_lists() {
+    let (app, ops) = common::boot_scripted(false, |s| {
+        s.priority_inbox.strata = vec![];
+        s.priority_inbox.labels = vec!["STARRED".into()];
+        s.priority_inbox.min_find_priority = None;
+        s.priority_inbox.min_importance = None;
+    })
+    .await;
+    let dig =
+        common::fixture_dig_synced(&app, &ops, "Personal", "me@gmail.com", 7, 8, json!({})).await;
+    let store = app.stores.dig(&dig.id).unwrap();
+    let ids = repo::messages::ids_since(
+        &store,
+        &(chrono::Utc::now() - chrono::Duration::days(3650)),
+        10_000,
+    )
+    .unwrap();
+    assert!(ids.len() >= 5, "the fixture account has mail");
+    for id in &ids {
+        repo::messages::set_labels(&store, id, &[]).unwrap();
+    }
+    let set = |id: &MessageId, labels: &[&str]| {
+        let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+        repo::messages::set_labels(&store, id, &labels).unwrap();
+    };
+    set(&ids[0], &["UNREAD", "STARRED"]);
+    set(&ids[1], &["STARRED"]);
+    set(&ids[2], &["UNREAD"]);
+    set(&ids[3], &["UNREAD"]);
+
+    let counts = app.unread_counts(None).unwrap();
+    assert_eq!(counts.inbox, 3, "all unread mail");
+    let page = app
+        .priority_inbox(
+            None,
+            &PageRequest {
+                cursor: None,
+                limit: Some(500),
+            },
+        )
+        .unwrap();
+    let bold = page
+        .items
+        .iter()
+        .filter(|m| m.labels.iter().any(|l| l == "UNREAD"))
+        .count() as u64;
+    assert_eq!(counts.priority, bold, "the Priority page's bold rows");
+    assert!(
+        page.items.iter().any(|m| m.id == ids[0]) && counts.priority >= 1,
+        "the unread starred message is counted"
+    );
+
+    app.runtime
+        .invoke_as_user(
+            "move_to_spoil",
+            json!({ "digId": dig.id, "messageIds": [ids[3]] }),
+        )
+        .await
+        .unwrap();
+    let after = app.unread_counts(Some(&dig.id)).unwrap();
+    let in_spoil = repo::messages::labels_of(&store, &ids[3])
+        .unwrap()
+        .contains(&"UNREAD".to_string());
+    assert_eq!(
+        after.spoil,
+        u64::from(in_spoil),
+        "Spoil counts its unread mail"
+    );
+    assert_eq!(after.contamination, 0);
 }
